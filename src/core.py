@@ -326,12 +326,15 @@ def register_url_protocol(include_trust: bool = False) -> None:
 
 def is_aimail_protocol_trusted() -> bool:
     for office_ver in ("16.0", "15.0", "14.0"):
-        subkey = rf"Software\Policies\Microsoft\Office\{office_ver}\Common\Security\Trusted Protocols\All Applications\aimail:"
-        try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey):
-                return True
-        except OSError:
-            continue
+        for subkey in (
+            rf"Software\Policies\Microsoft\Office\{office_ver}\Common\Security\Trusted Protocols\All Applications\aimail:",
+            rf"Software\Microsoft\Office\{office_ver}\Common\Security\Trusted Protocols\All Applications\aimail:",
+        ):
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_READ):
+                    return True
+            except OSError:
+                continue
     return False
 
 
@@ -342,7 +345,7 @@ def apply_trust_aimail_protocol() -> Tuple[bool, str]:
             return (
                 True,
                 "Протокол aimail:// успішно додано до довірених протоколів Microsoft Office (Trusted Protocols).\n\n"
-                "Перезапустіть Outlook 1 раз, щоб попередження безпеки при кліку «Відкрити →» більше не з'являлися.",
+                "Перезапустіть Outlook 1 раз, щоб попередження безпеки при кліку по темі листа більше не з'являлися.",
             )
     except Exception as exc:
         logger.warning("Direct registry trust_aimail_protocol failed: %s", exc)
@@ -364,18 +367,41 @@ def apply_trust_aimail_protocol() -> Tuple[bool, str]:
 def remove_trust_aimail_protocol() -> Tuple[bool, str]:
     for office_ver in ("16.0", "15.0", "14.0"):
         for prefix in (
-            rf"Software\Policies\Microsoft\Office\{office_ver}\Common\Security\Trusted Protocols\All Applications\aimail:",
             rf"Software\Microsoft\Office\{office_ver}\Common\Security\Trusted Protocols\All Applications\aimail:",
+            rf"Software\Policies\Microsoft\Office\{office_ver}\Common\Security\Trusted Protocols\All Applications\aimail:",
         ):
             _delete_reg_tree(winreg.HKEY_CURRENT_USER, prefix)
 
-    if is_aimail_protocol_trusted():
-        return False, "Не вдалося видалити запис Trusted Protocols із реєстру (можливо, обмежено політиками)."
-    return (
-        True,
-        "Запис trust_aimail_protocol видалено з Office Trusted Protocols.\n\n"
-        "Перезапустіть Outlook 1 раз, щоб повернути стандартне вікно підтвердження безпеки.",
-    )
+    if not is_aimail_protocol_trusted():
+        return (
+            True,
+            "Запис trust_aimail_protocol видалено з Office Trusted Protocols.\n\n"
+            "Перезапустіть Outlook 1 раз, щоб повернути стандартне вікно підтвердження безпеки.",
+        )
+
+    # HKCU\Software\Policies requires UAC elevation to delete; open a standard .reg removal file
+    try:
+        import tempfile
+
+        reg_path = Path(tempfile.gettempdir()) / "remove_trust_aimail_protocol.reg"
+        reg_content = (
+            "Windows Registry Editor Version 5.00\r\n\r\n"
+            "[-HKEY_CURRENT_USER\\Software\\Policies\\Microsoft\\Office\\16.0\\Common\\Security\\Trusted Protocols\\All Applications\\aimail:]\r\n"
+            "[-HKEY_CURRENT_USER\\Software\\Policies\\Microsoft\\Office\\15.0\\Common\\Security\\Trusted Protocols\\All Applications\\aimail:]\r\n"
+            "[-HKEY_CURRENT_USER\\Software\\Policies\\Microsoft\\Office\\14.0\\Common\\Security\\Trusted Protocols\\All Applications\\aimail:]\r\n"
+            "[-HKEY_CURRENT_USER\\Software\\Microsoft\\Office\\16.0\\Common\\Security\\Trusted Protocols\\All Applications\\aimail:]\r\n"
+            "[-HKEY_CURRENT_USER\\Software\\Microsoft\\Office\\15.0\\Common\\Security\\Trusted Protocols\\All Applications\\aimail:]\r\n"
+            "[-HKEY_CURRENT_USER\\Software\\Microsoft\\Office\\14.0\\Common\\Security\\Trusted Protocols\\All Applications\\aimail:]\r\n"
+        )
+        reg_path.write_text(reg_content, encoding="utf-16")
+        os.startfile(str(reg_path))
+        return (
+            True,
+            "Ключ у гілці Policies захищений Windows — відкрито запит на видалення в Редакторі реєстру.\n\n"
+            "Підтвердьте видалення («Так») та перезапустіть Outlook 1 раз.",
+        )
+    except Exception as exc:
+        return False, f"Не вдалося видалити запис Trusted Protocols із реєстру: {exc}"
 
 
 def set_windows_autostart(enabled: bool, command_override: str = "") -> None:
@@ -441,16 +467,32 @@ def signal_running_tray_to_stop(wait_sec: float = 2.0) -> None:
 
 
 def _delete_reg_tree(root: int, subkey: str) -> None:
+    # Open with KEY_READ (not KEY_ALL_ACCESS) because HKCU\Software\Policies denies WRITE_DAC/OWNER
+    children = []
     try:
-        with winreg.OpenKey(root, subkey, 0, winreg.KEY_ALL_ACCESS) as key:
+        with winreg.OpenKey(root, subkey, 0, winreg.KEY_READ) as key:
+            idx = 0
             while True:
                 try:
-                    _delete_reg_tree(root, f"{subkey}\\{winreg.EnumKey(key, 0)}")
+                    children.append(winreg.EnumKey(key, idx))
+                    idx += 1
                 except OSError:
                     break
-        winreg.DeleteKey(root, subkey)
     except OSError:
         pass
+
+    for child in children:
+        _delete_reg_tree(root, f"{subkey}\\{child}")
+
+    for view_flag in (0, winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+        try:
+            if view_flag:
+                winreg.DeleteKeyEx(root, subkey, view_flag, 0)
+            else:
+                winreg.DeleteKey(root, subkey)
+            return
+        except OSError:
+            continue
 
 
 def _create_shortcut(

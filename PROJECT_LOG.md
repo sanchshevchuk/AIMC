@@ -4,6 +4,23 @@
 
 ---
 
+## v0.6.7 (2026-12-13) — Live 10-Language Desktop UI, Reordered AI Setup & Trusted Protocol Fix
+
+### New & Improved
+- **Full 10-Language Live Desktop UI Localization (`src/ui_i18n.py`, `src/ui.py`):**
+  - Added a complete 10-language UI translation catalog (`en`, `uk`, `pl`, `de`, `es`, `fr`, `it`, `pt`, `tr`, `ru`) covering `SettingsWindow`, `InstallerWindow`, right-click clipboard menus, update banners, and dynamic `TrayMonitor` context menus.
+  - Selecting a language in **Criteria & Language** now updates the entire interface immediately without restarting, preserves unsaved form edits and loaded mailboxes/models, and persists the selected language to `config.json`.
+  - `InstallerWindow` automatically matches an existing `config.json` language or the current Windows UI language.
+- **Streamlined AI Provider Tab (`src/ui.py`):**
+  - Reordered setup into a natural 3-step flow: **1. AI Provider (+ Get API)** → **2. API Key (+ Paste / Show / Test Connection)** → **3. Model (+ Refresh list & tier filter)**.
+  - Automatically refreshes the available model list after a successful connection test.
+  - Hides the `Base URL` field for standard cloud providers (`Gemini`, `OpenAI`, `Claude`) and displays it dynamically only for `OpenAI-compatible / Local Ollama`.
+- **Trusted Protocols Removal & Card Subtitle Wrapping (`src/core.py`, `src/ui.py`):**
+  - Fixed `remove_trust_aimail_protocol()` on Windows policy-restricted registry keys (`HKCU\Software\Policies\...`) by avoiding `KEY_ALL_ACCESS` and launching an elevated `.reg` deletion fallback when needed.
+  - Added proper subtitle wrapping (`wraplength=540`) in settings cards so long descriptions never clip at the right edge.
+
+---
+
 ## v0.6.6 (2026-12-13) — Clean PyInstaller 6 Restart After Self-Update
 
 ### Fixed

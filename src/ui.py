@@ -1,6 +1,7 @@
 import copy
 import ctypes
 import datetime
+import json
 import logging
 import os
 import subprocess
@@ -44,6 +45,7 @@ from .core import (
     sync_installed_version_meta,
 )
 from .i18n import LANG_CODE_TO_LABEL, LANGUAGE_CHOICES, normalize_lang_code
+from .ui_i18n import detect_windows_lang, tr
 from .outlook import (
     get_unread_digest_status,
     is_outlook_running,
@@ -58,16 +60,16 @@ PROVIDER_LABELS = [
     ("gemini", "Gemini (Google AI Studio)"),
     ("openai", "OpenAI (ChatGPT API)"),
     ("claude", "Claude (Anthropic API)"),
-    ("openai_compatible", "OpenAI-compatible / Локальна Ollama"),
+    ("openai_compatible", "OpenAI-compatible / Local Ollama"),
 ]
 LABEL_TO_KEY = {lbl: key for key, lbl in PROVIDER_LABELS}
 KEY_TO_LABEL = {key: lbl for key, lbl in PROVIDER_LABELS}
 
 MODEL_HINTS = {
-    "gemini": "Напр.: gemini-3.5-flash-lite, gemini-3.5-flash, gemini-3.1-flash-lite",
-    "openai": "Напр.: gpt-4.1-mini, gpt-4o-mini, gpt-5-mini",
-    "claude": "Напр.: claude-haiku-4-5, claude-sonnet-4-6",
-    "openai_compatible": "Напр.: qwen2.5:7b, llama3.1:8b (Ollama: http://localhost:11434/v1)",
+    "gemini": "e.g. gemini-3.5-flash-lite, gemini-3.5-flash, gemini-3.1-flash-lite",
+    "openai": "e.g. gpt-4.1-mini, gpt-4o-mini, gpt-5-mini",
+    "claude": "e.g. claude-haiku-4-5, claude-sonnet-4-6",
+    "openai_compatible": "e.g. qwen2.5:7b, llama3.1:8b (Ollama: http://localhost:11434/v1)",
 }
 
 PROVIDER_API_URLS = {
@@ -276,6 +278,8 @@ def _make_card(
                 bg=BG_CARD,
                 fg=INK_MUTED,
                 anchor="w",
+                justify="left",
+                wraplength=540,
             ).pack(anchor="w", pady=(1, 0))
         if header_right is not None:
             right = tk.Frame(hdr, bg=BG_CARD)
@@ -391,12 +395,15 @@ class SettingsWindow:
             self._apply_win32_taskbar_icon(ico_path)
 
         self.store_vars: Dict[str, tk.BooleanVar] = {}
+        self._cached_stores: List[Dict[str, Any]] = []
         self._loaded_models: List[Dict[str, str]] = []
         self._current_provider = self.cfg.get("provider", "gemini")
+        self._lang = normalize_lang_code(self.cfg.get("prompt", {}).get("language", "uk"))
         self._nav_items: Dict[str, Tuple[tk.Frame, tk.Frame, tk.Label]] = {}
         self._pages: Dict[str, tk.Frame] = {}
         self._active_page: str = ""
         self._available_update: Optional[UpdateInfo] = None
+        self._poll_after_id: Optional[str] = None
 
         self._configure_styles()
         self._build_ui()
@@ -413,6 +420,63 @@ class SettingsWindow:
             self._load_models_async()
         if self.cfg.get("updates", {}).get("auto_check", True):
             self._check_updates_async(silent=True)
+
+    def _t(self, key: str, **kw: Any) -> str:
+        return tr(self._lang, key, **kw)
+
+    def _on_language_changed(self, _event: Any = None) -> None:
+        new_lang = normalize_lang_code(self.lang_var.get())
+        if new_lang == self._lang:
+            return
+        try:
+            self.cfg = self._collect_config()
+        except Exception:
+            pass
+        self._lang = new_lang
+        self.cfg.setdefault("prompt", {})["language"] = new_lang
+        # Persist chosen UI & digest language immediately so closing without "Save" still keeps it
+        try:
+            disk_cfg = load_config()
+            disk_cfg.setdefault("prompt", {})["language"] = new_lang
+            save_config(disk_cfg)
+        except Exception:
+            pass
+
+        prev_page = self._active_page or "prompt"
+        saved_models = list(self._loaded_models)
+        saved_stores = list(self._cached_stores)
+        saved_update = self._available_update
+
+        if self._poll_after_id:
+            try:
+                self.root.after_cancel(self._poll_after_id)
+            except Exception:
+                pass
+            self._poll_after_id = None
+
+        for child in list(self.root.winfo_children()):
+            if child is not getattr(self, "_ctx_menu", None):
+                child.destroy()
+
+        self._nav_items = {}
+        self._pages = {}
+        self._active_page = ""
+        self._build_ui()
+        self._rebuild_ctx_menu()
+        if saved_stores:
+            self._populate_stores(saved_stores, None)
+        if saved_models:
+            self._loaded_models = saved_models
+            self._apply_model_filter()
+            free_cnt = sum(1 for m in saved_models if m.get("tier") == "free")
+            paid_cnt = sum(1 for m in saved_models if m.get("tier") == "paid")
+            self.model_hint_var.set(
+                self._t("models_loaded", total=len(saved_models), free=free_cnt, paid=paid_cnt)
+            )
+        if saved_update is not None and saved_update.has_update:
+            self._show_update_banner(saved_update)
+        self._select_page(prev_page)
+        self._refresh_home_summary()
 
     def _apply_win32_taskbar_icon(self, ico_path: Any) -> None:
         """Explicitly set Win32 WM_SETICON (small & big) on the top-level HWND."""
@@ -583,7 +647,7 @@ class SettingsWindow:
         self._status_dot = tk.Label(status_group, text="●", font=(UI_FONT, 9), bg=BG_CARD, fg=SEM_OK)
         self._status_dot.pack(side="left", padx=(0, 6))
 
-        self.status_var = tk.StringVar(value="Готово до роботи.")
+        self.status_var = tk.StringVar(value=self._t("status_ready"))
         tk.Label(
             status_group,
             textvariable=self.status_var,
@@ -605,7 +669,7 @@ class SettingsWindow:
 
         _FlatButton(
             btn_group,
-            text="Зберегти налаштування",
+            text=self._t("btn_save"),
             command=self._save_all,
             variant="primary",
             padx=16,
@@ -613,7 +677,7 @@ class SettingsWindow:
         ).pack(side="left", padx=(0, 8))
         _FlatButton(
             btn_group,
-            text="Закрити",
+            text=self._t("btn_close"),
             command=self.root.destroy,
             variant="secondary",
             padx=14,
@@ -660,11 +724,11 @@ class SettingsWindow:
         nav_container.pack(fill="x")
 
         nav_defs = [
-            ("home", "Головна"),
-            ("ai", "ШІ-провайдер"),
-            ("outlook", "Outlook і Скриньки"),
-            ("schedule", "Розклад і Автозапуск"),
-            ("prompt", "Критерії (Промпт)"),
+            ("home", self._t("nav_home")),
+            ("ai", self._t("nav_ai")),
+            ("outlook", self._t("nav_outlook")),
+            ("schedule", self._t("nav_schedule")),
+            ("prompt", self._t("nav_prompt")),
         ]
         for key, label in nav_defs:
             self._add_nav_item(nav_container, key, label)
@@ -675,7 +739,7 @@ class SettingsWindow:
         tk.Frame(sb_footer, bg=BORDER, height=1).pack(fill="x", pady=(0, 8))
         self.btn_check_update = _FlatButton(
             sb_footer,
-            text="Перевірити оновлення",
+            text=self._t("btn_check_updates"),
             command=lambda: self._check_updates_async(silent=False),
             variant="subtle",
             padx=8,
@@ -685,7 +749,7 @@ class SettingsWindow:
         self.btn_check_update.pack(fill="x", pady=(0, 8))
         tk.Label(
             sb_footer,
-            text=f"Версія {__version__}",
+            text=self._t("version_lbl", v=__version__),
             font=(UI_FONT, 8, "bold"),
             bg=BG_SIDEBAR,
             fg=INK_BODY,
@@ -799,8 +863,8 @@ class SettingsWindow:
     def _build_home_tab(self, f: tk.Frame) -> None:
         _make_page_header(
             f,
-            "Панель керування",
-            "Миттєва перевірка пошти, поточна конфігурація та історія запусків",
+            self._t("home_title"),
+            self._t("home_sub"),
         ).pack(fill="x", pady=(0, 10))
 
         # Hidden update banner (shown dynamically when a newer GitHub Release exists)
@@ -818,7 +882,7 @@ class SettingsWindow:
             fg=BRAND_NAVY,
             anchor="w",
         ).pack(anchor="w")
-        self.update_sub_var = tk.StringVar(value="Налаштування, API-ключ та скриньки залишаться без змін.")
+        self.update_sub_var = tk.StringVar(value=self._t("upd_sub"))
         tk.Label(
             ub_left,
             textvariable=self.update_sub_var,
@@ -831,7 +895,7 @@ class SettingsWindow:
         ub_right.pack(side="right", padx=(10, 0))
         self.btn_install_update = _FlatButton(
             ub_right,
-            text="Оновити зараз",
+            text=self._t("btn_upd_now"),
             command=self._install_update_async,
             variant="primary",
             padx=12,
@@ -841,7 +905,7 @@ class SettingsWindow:
         self.btn_install_update.pack(side="left", padx=(0, 6))
         _FlatButton(
             ub_right,
-            text="Що нового",
+            text=self._t("btn_whats_new"),
             command=self._open_release_notes,
             variant="secondary",
             padx=10,
@@ -850,7 +914,7 @@ class SettingsWindow:
         ).pack(side="left")
 
         # Action card
-        act_card, act_body = _make_card(f, title="Перевірка пошти", pad=(13, 10))
+        act_card, act_body = _make_card(f, title=self._t("home_check_card"), pad=(13, 10))
         self._home_act_card = act_card
         act_card.pack(fill="x", pady=(0, 9))
 
@@ -861,7 +925,7 @@ class SettingsWindow:
 
         self.btn_run_new = _FlatButton(
             primary_grid,
-            text="Перевірити останні (нові)",
+            text=self._t("btn_check_new"),
             command=lambda: self._run_now_async(offline_preview=False, ignore_seen=False),
             variant="primary",
             padx=14,
@@ -872,7 +936,7 @@ class SettingsWindow:
 
         self.btn_run_all = _FlatButton(
             primary_grid,
-            text="Перевірити всі за період",
+            text=self._t("btn_check_all"),
             command=lambda: self._run_now_async(offline_preview=False, ignore_seen=True),
             variant="secondary",
             padx=14,
@@ -884,7 +948,7 @@ class SettingsWindow:
 
         tk.Label(
             primary_grid,
-            text="Лише нові листи, які ще не аналізувались",
+            text=self._t("hint_check_new"),
             font=(UI_FONT, 8),
             bg=BG_CARD,
             fg=INK_MUTED,
@@ -894,7 +958,7 @@ class SettingsWindow:
         ).grid(row=1, column=0, sticky="w", pady=(3, 0), padx=(2, 6))
         tk.Label(
             primary_grid,
-            text="Повторний аналіз усіх листів у вікні перевірки",
+            text=self._t("hint_check_all"),
             font=(UI_FONT, 8),
             bg=BG_CARD,
             fg=INK_MUTED,
@@ -910,7 +974,7 @@ class SettingsWindow:
 
         self.btn_open_digest = _FlatButton(
             quick_row,
-            text="Відкрити AI Digest в Outlook",
+            text=self._t("btn_open_digest"),
             command=self._open_digest_async,
             variant="subtle",
             padx=10,
@@ -920,7 +984,7 @@ class SettingsWindow:
 
         self.btn_preview = _FlatButton(
             quick_row,
-            text="Тест без ШІ (прев'ю)",
+            text=self._t("btn_preview"),
             command=lambda: self._run_now_async(offline_preview=True, ignore_seen=True),
             variant="subtle",
             padx=10,
@@ -930,7 +994,7 @@ class SettingsWindow:
 
         _FlatButton(
             quick_row,
-            text="Відкрити логи",
+            text=self._t("btn_open_logs"),
             command=lambda: os.startfile(str(get_log_dir())),
             variant="subtle",
             padx=10,
@@ -953,9 +1017,9 @@ class SettingsWindow:
 
         for col_idx, (eyebrow, main_var, sub_var, pad_r) in enumerate(
             [
-                ("ШІ-МОДЕЛЬ", self.tile_ai_var, self.tile_ai_sub_var, (0, 5)),
-                ("СКРИНЬКИ ТА ПЕРІОД", self.tile_ol_var, self.tile_ol_sub_var, (3, 3)),
-                ("АВТО-РОЗКЛАД", self.tile_sc_var, self.tile_sc_sub_var, (5, 0)),
+                (self._t("tile_ai"), self.tile_ai_var, self.tile_ai_sub_var, (0, 5)),
+                (self._t("tile_ol"), self.tile_ol_var, self.tile_ol_sub_var, (3, 3)),
+                (self._t("tile_sc"), self.tile_sc_var, self.tile_sc_sub_var, (5, 0)),
             ]
         ):
             t_outer, t_body = _make_card(tiles_row, pad=(10, 8))
@@ -992,8 +1056,8 @@ class SettingsWindow:
         # Run history card
         hist_card, hist_body = _make_card(
             f,
-            title="Останні перевірки",
-            subtitle="Подвійний клік по рядку — повний опис результату",
+            title=self._t("hist_title"),
+            subtitle=self._t("hist_sub"),
             pad=(12, 10),
         )
         hist_card.pack(fill="both", expand=True)
@@ -1009,10 +1073,10 @@ class SettingsWindow:
             selectmode="browse",
             style="Modern.Treeview",
         )
-        self.history_tree.heading("time", text="Час", anchor="w")
-        self.history_tree.heading("trigger", text="Режим", anchor="w")
-        self.history_tree.heading("status", text="Статус", anchor="center")
-        self.history_tree.heading("message", text="Результат", anchor="w")
+        self.history_tree.heading("time", text=self._t("col_time"), anchor="w")
+        self.history_tree.heading("trigger", text=self._t("col_mode"), anchor="w")
+        self.history_tree.heading("status", text=self._t("col_status"), anchor="center")
+        self.history_tree.heading("message", text=self._t("col_result"), anchor="w")
         self.history_tree.column("time", width=self._s(88), minwidth=self._s(78), stretch=False, anchor="w")
         self.history_tree.column("trigger", width=self._s(108), minwidth=self._s(88), stretch=False, anchor="w")
         self.history_tree.column("status", width=self._s(82), minwidth=self._s(70), stretch=False, anchor="center")
@@ -1037,7 +1101,7 @@ class SettingsWindow:
     def _schedule_history_poll(self) -> None:
         try:
             if self.root.winfo_exists():
-                self.root.after(8000, self._poll_history_tick)
+                self._poll_after_id = self.root.after(8000, self._poll_history_tick)
         except Exception:
             pass
 
@@ -1070,7 +1134,7 @@ class SettingsWindow:
         for iid in self.history_tree.get_children():
             self.history_tree.delete(iid)
 
-        status_labels = {"ok": "OK", "empty": "Без нових", "error": "Помилка"}
+        status_labels = {"ok": self._t("st_ok"), "empty": self._t("st_empty"), "error": self._t("st_error")}
         for idx, item in enumerate(history):
             st_code = str(item.get("status") or "empty")
             kind = st_code if st_code in ("ok", "empty", "error") else "empty"
@@ -1107,17 +1171,17 @@ class SettingsWindow:
         model = parse_model_id(cfg.get("providers", {}).get(prov, {}).get("model", ""))
         ol = cfg.get("outlook", {})
         stores = ol.get("selected_stores") or []
-        stores_txt = f"Обрано: {len(stores)}" if stores else "Усі активні скриньки"
+        stores_txt = self._t("tile_selected_n", n=len(stores)) if stores else self._t("tile_all_stores")
         hours = ol.get("lookback_hours", 24)
         folder = ol.get("digest_folder_name", "AI Digest")
         sc = cfg.get("schedule", {})
-        times = ", ".join(sc.get("times") or []) or "вимкнено"
-        on_start = "Старт при відкритті Outlook" if sc.get("check_on_outlook_start", True) else "Лише за розкладом / вручну"
+        times = ", ".join(sc.get("times") or []) or self._t("tile_disabled")
+        on_start = self._t("tile_on_start") if sc.get("check_on_outlook_start", True) else self._t("tile_manual_only")
 
-        self.tile_ai_var.set(model or "(не обрано)")
-        self.tile_ai_sub_var.set(f"Провайдер: {prov}")
+        self.tile_ai_var.set(model or self._t("tile_not_selected"))
+        self.tile_ai_sub_var.set(self._t("tile_provider", p=prov))
         self.tile_ol_var.set(stores_txt)
-        self.tile_ol_sub_var.set(f"{hours} год. → папка «{folder}»")
+        self.tile_ol_sub_var.set(self._t("tile_hours_folder", h=hours, f=folder))
         self.tile_sc_var.set(times)
         self.tile_sc_sub_var.set(on_start)
         self._refresh_history_table()
@@ -1152,17 +1216,17 @@ class SettingsWindow:
     def _build_ai_tab(self, f: tk.Frame) -> None:
         _make_page_header(
             f,
-            "ШІ-провайдер",
-            "Налаштування постачальника, вибір моделі та перевірка API-з'єднання",
-        ).pack(fill="x", pady=(0, 14))
+            self._t("ai_title"),
+            self._t("ai_sub"),
+        ).pack(fill="x", pady=(0, 12))
 
-        # Card 1: Provider & Model
-        c1, b1 = _make_card(f, title="Провайдер і модель", pad=(16, 14))
+        # Card 1: Provider, API Key & Connection Check
+        c1, b1 = _make_card(f, title=self._t("ai_card_conn"), pad=(16, 13))
         c1.pack(fill="x", pady=(0, 12))
         b1.columnconfigure(1, weight=1)
         b1.columnconfigure(2, weight=0)
 
-        tk.Label(b1, text="Провайдер ШІ", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+        tk.Label(b1, text=self._t("ai_lbl_provider"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
             row=0, column=0, sticky="w", pady=6
         )
         self.provider_var = tk.StringVar(
@@ -1179,7 +1243,7 @@ class SettingsWindow:
 
         self.btn_get_api = _FlatButton(
             b1,
-            text="Отримати API",
+            text=self._t("btn_get_api"),
             command=self._open_provider_api_page,
             variant="subtle",
             padx=12,
@@ -1187,31 +1251,101 @@ class SettingsWindow:
         )
         self.btn_get_api.grid(row=0, column=2, sticky="ew", pady=6, padx=(8, 0))
 
-        tk.Label(b1, text="Модель", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+        tk.Label(b1, text=self._t("ai_lbl_key"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
             row=1, column=0, sticky="w", pady=6
         )
+        key_frame = tk.Frame(b1, bg=BG_CARD)
+        key_frame.grid(row=1, column=1, columnspan=2, sticky="ew", pady=6, padx=(12, 0))
+        key_frame.columnconfigure(0, weight=1)
+
+        self.api_key_var = tk.StringVar()
+        self.api_key_entry = ttk.Entry(key_frame, textvariable=self.api_key_var, show="*")
+        self.api_key_entry.grid(row=0, column=0, sticky="ew")
+
+        _FlatButton(
+            key_frame,
+            text=self._t("btn_paste"),
+            command=self._paste_api_key,
+            variant="subtle",
+            padx=10,
+            pady=4,
+            font_size=8,
+        ).grid(row=0, column=1, padx=(6, 0))
+
+        self.show_key_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            key_frame,
+            text=self._t("chk_show"),
+            variable=self.show_key_var,
+            command=lambda: self.api_key_entry.configure(show="" if self.show_key_var.get() else "*"),
+            style="Card.TCheckbutton",
+        ).grid(row=0, column=2, padx=(8, 0))
+
+        # Base URL row (only shown for OpenAI-compatible / local Ollama)
+        self.base_url_lbl = tk.Label(b1, text="Base URL", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY)
+        self.base_url_var = tk.StringVar()
+        self.base_url_entry = ttk.Entry(b1, textvariable=self.base_url_var)
+
+        test_frame = tk.Frame(b1, bg=BG_CARD)
+        test_frame.grid(row=3, column=1, columnspan=2, sticky="w", padx=(12, 0), pady=(8, 2))
+        self.btn_test_ai = _FlatButton(
+            test_frame,
+            text=self._t("btn_test_ai"),
+            command=self._test_ai_async,
+            variant="secondary",
+            padx=14,
+            pady=5,
+            bold=True,
+        )
+        self.btn_test_ai.pack(side="left")
+
+        self.ai_test_lbl = tk.Label(
+            b1,
+            text="",
+            font=(UI_FONT, 9),
+            bg=BG_CARD,
+            fg=SEM_INFO,
+            wraplength=self._s(460),
+            justify="left",
+            anchor="w",
+        )
+        self.ai_test_lbl.grid(row=4, column=1, columnspan=2, sticky="w", padx=(12, 0), pady=(4, 0))
+
+        # Card 2: Model selection
+        c2, b2 = _make_card(f, title=self._t("ai_card_model"), pad=(16, 13))
+        c2.pack(fill="x")
+        b2.columnconfigure(1, weight=1)
+        b2.columnconfigure(2, weight=0)
+
+        tk.Label(b2, text=self._t("ai_lbl_model"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+            row=0, column=0, sticky="w", pady=6
+        )
         self.model_var = tk.StringVar()
-        self.model_combo = ttk.Combobox(b1, textvariable=self.model_var)
-        self.model_combo.grid(row=1, column=1, sticky="ew", pady=6, padx=(12, 0))
+        self.model_combo = ttk.Combobox(b2, textvariable=self.model_var)
+        self.model_combo.grid(row=0, column=1, sticky="ew", pady=6, padx=(12, 0))
         self.model_combo.bind("<<ComboboxSelected>>", self._on_model_selected)
 
         self.btn_refresh_models = _FlatButton(
-            b1,
-            text="Оновити список",
+            b2,
+            text=self._t("btn_refresh_models"),
             command=self._load_models_async,
             variant="subtle",
             padx=12,
             pady=5,
         )
-        self.btn_refresh_models.grid(row=1, column=2, sticky="ew", pady=6, padx=(8, 0))
+        self.btn_refresh_models.grid(row=0, column=2, sticky="ew", pady=6, padx=(8, 0))
 
-        tier_row = tk.Frame(b1, bg=BG_CARD)
-        tier_row.grid(row=2, column=1, columnspan=2, sticky="w", padx=(12, 0), pady=(2, 2))
-        tk.Label(tier_row, text="Фільтр:", font=(UI_FONT, 8), bg=BG_CARD, fg=INK_MUTED).pack(
+        tier_row = tk.Frame(b2, bg=BG_CARD)
+        tier_row.grid(row=1, column=1, columnspan=2, sticky="w", padx=(12, 0), pady=(2, 2))
+        tk.Label(tier_row, text=self._t("ai_filter"), font=(UI_FONT, 8), bg=BG_CARD, fg=INK_MUTED).pack(
             side="left", padx=(0, 8)
         )
         self.model_tier_var = tk.StringVar(value="all")
-        for val, lbl in (("all", "Усі"), ("free", "Free tier / локальні"), ("paid", "Платні / Pro")):
+        for val, lbl in (
+            ("all", self._t("filter_all")),
+            ("free", self._t("filter_free")),
+            ("paid", self._t("filter_paid")),
+        ):
             ttk.Radiobutton(
                 tier_row,
                 text=lbl,
@@ -1223,7 +1357,7 @@ class SettingsWindow:
 
         self.model_hint_var = tk.StringVar()
         tk.Label(
-            b1,
+            b2,
             textvariable=self.model_hint_var,
             font=(UI_FONT, 8),
             bg=BG_CARD,
@@ -1231,73 +1365,7 @@ class SettingsWindow:
             wraplength=self._s(460),
             justify="left",
             anchor="w",
-        ).grid(row=3, column=1, columnspan=2, sticky="w", padx=(12, 0), pady=(2, 0))
-
-        # Card 2: Credentials & Connection Test
-        c2, b2 = _make_card(f, title="Автентифікація та підключення", pad=(16, 14))
-        c2.pack(fill="x")
-        b2.columnconfigure(1, weight=1)
-
-        tk.Label(b2, text="API-ключ", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
-            row=0, column=0, sticky="w", pady=6
-        )
-        key_frame = tk.Frame(b2, bg=BG_CARD)
-        key_frame.grid(row=0, column=1, sticky="ew", pady=6, padx=(12, 0))
-        key_frame.columnconfigure(0, weight=1)
-
-        self.api_key_var = tk.StringVar()
-        self.api_key_entry = ttk.Entry(key_frame, textvariable=self.api_key_var, show="*")
-        self.api_key_entry.grid(row=0, column=0, sticky="ew")
-
-        _FlatButton(
-            key_frame,
-            text="Вставити",
-            command=self._paste_api_key,
-            variant="subtle",
-            padx=10,
-            pady=4,
-            font_size=8,
-        ).grid(row=0, column=1, padx=(6, 0))
-
-        self.show_key_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            key_frame,
-            text="Показати",
-            variable=self.show_key_var,
-            command=lambda: self.api_key_entry.configure(show="" if self.show_key_var.get() else "*"),
-            style="Card.TCheckbutton",
-        ).grid(row=0, column=2, padx=(8, 0))
-
-        tk.Label(b2, text="Base URL", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
-            row=1, column=0, sticky="w", pady=6
-        )
-        self.base_url_var = tk.StringVar()
-        ttk.Entry(b2, textvariable=self.base_url_var).grid(row=1, column=1, sticky="ew", pady=6, padx=(12, 0))
-
-        test_frame = tk.Frame(b2, bg=BG_CARD)
-        test_frame.grid(row=2, column=1, sticky="w", padx=(12, 0), pady=(12, 4))
-        self.btn_test_ai = _FlatButton(
-            test_frame,
-            text="Перевірити підключення до ШІ",
-            command=self._test_ai_async,
-            variant="secondary",
-            padx=14,
-            pady=6,
-            bold=True,
-        )
-        self.btn_test_ai.pack(side="left")
-
-        self.ai_test_lbl = tk.Label(
-            b2,
-            text="",
-            font=(UI_FONT, 9),
-            bg=BG_CARD,
-            fg=SEM_INFO,
-            wraplength=460,
-            justify="left",
-            anchor="w",
-        )
-        self.ai_test_lbl.grid(row=3, column=1, sticky="w", padx=(12, 0), pady=(4, 0))
+        ).grid(row=2, column=1, columnspan=2, sticky="w", padx=(12, 0), pady=(2, 0))
 
         self._load_provider_fields(self._current_provider)
 
@@ -1312,15 +1380,19 @@ class SettingsWindow:
             self.api_key_entry.focus_set()
             self.api_key_entry.icursor("end")
 
+    def _rebuild_ctx_menu(self) -> None:
+        self._ctx_menu.delete(0, "end")
+        self._ctx_menu.add_command(label=self._t("ctx_cut"), command=lambda: self._ctx_action("cut"))
+        self._ctx_menu.add_command(label=self._t("ctx_copy"), command=lambda: self._ctx_action("copy"))
+        self._ctx_menu.add_command(label=self._t("ctx_paste"), command=lambda: self._ctx_action("paste"))
+        self._ctx_menu.add_separator()
+        self._ctx_menu.add_command(label=self._t("ctx_select_all"), command=lambda: self._ctx_action("select_all"))
+
     def _install_clipboard_helpers(self) -> None:
         """Enable Ctrl+C/V/X/A regardless of keyboard layout (UK/EN/RU/etc.) + right-click menu."""
         self._ctx_menu = tk.Menu(self.root, tearoff=0)
         self._ctx_widget: Optional[tk.Misc] = None
-        self._ctx_menu.add_command(label="Вирізати", command=lambda: self._ctx_action("cut"))
-        self._ctx_menu.add_command(label="Копіювати", command=lambda: self._ctx_action("copy"))
-        self._ctx_menu.add_command(label="Вставити", command=lambda: self._ctx_action("paste"))
-        self._ctx_menu.add_separator()
-        self._ctx_menu.add_command(label="Виділити все", command=lambda: self._ctx_action("select_all"))
+        self._rebuild_ctx_menu()
 
         self.root.bind_all("<Control-KeyPress>", self._on_ctrl_key, add="+")
         self.root.bind_all("<Button-3>", self._on_context_menu, add="+")
@@ -1436,7 +1508,7 @@ class SettingsWindow:
             messagebox.showerror(APP_NAME, str(exc))
             return
         self.btn_refresh_models.configure(state="disabled")
-        self.model_hint_var.set("Завантаження актуального списку моделей з API...")
+        self.model_hint_var.set(self._t("models_loading"))
 
         def worker() -> None:
             try:
@@ -1450,14 +1522,14 @@ class SettingsWindow:
     def _on_models_loaded(self, models: List[Dict[str, str]], err: Any) -> None:
         self.btn_refresh_models.configure(state="normal")
         if err:
-            self.model_hint_var.set(f"Не вдалося завантажити моделі: {err}")
+            self.model_hint_var.set(self._t("models_failed", err=err))
             return
         self._loaded_models = models
         self._apply_model_filter()
         free_cnt = sum(1 for m in models if m.get("tier") == "free")
         paid_cnt = sum(1 for m in models if m.get("tier") == "paid")
         self.model_hint_var.set(
-            f"Завантажено {len(models)} моделей (Free tier / локальних: {free_cnt}, платних / Pro: {paid_cnt})."
+            self._t("models_loaded", total=len(models), free=free_cnt, paid=paid_cnt)
         )
 
     def _save_provider_fields_to_mem(self, pkey: str) -> None:
@@ -1471,10 +1543,17 @@ class SettingsWindow:
         self.model_var.set(parse_model_id(p.get("model", "")))
         self.api_key_var.set(p.get("api_key", ""))
         self.base_url_var.set(p.get("base_url", ""))
+        if pkey == "openai_compatible":
+            self.base_url_lbl.grid(row=2, column=0, sticky="w", pady=6)
+            self.base_url_entry.grid(row=2, column=1, columnspan=2, sticky="ew", pady=6, padx=(12, 0))
+        else:
+            self.base_url_lbl.grid_forget()
+            self.base_url_entry.grid_forget()
         self._loaded_models = []
         self.model_combo["values"] = []
         self.model_tier_var.set("all")
         self.model_hint_var.set(MODEL_HINTS.get(pkey, ""))
+        self.ai_test_lbl.configure(text="")
 
     def _on_provider_changed(self, _event: Any = None) -> None:
         self._save_provider_fields_to_mem(self._current_provider)
@@ -1492,19 +1571,19 @@ class SettingsWindow:
 
         _make_page_header(
             f,
-            "Outlook і Скриньки",
-            "Вибір поштових скриньок, формат дайджесту, фільтри та довірений протокол aimail://",
+            self._t("ol_title"),
+            self._t("ol_sub"),
         ).pack(fill="x", pady=(0, 14))
 
         # Card 1: Mailboxes
         c1, self.stores_frame = _make_card(
             f,
-            title="Скриньки Outlook для перевірки",
-            subtitle="Якщо нічого не позначено — перевіряються всі активні скриньки",
+            title=self._t("ol_card_stores"),
+            subtitle=self._t("ol_card_stores_sub"),
             pad=(16, 12),
             header_right=lambda r: _FlatButton(
                 r,
-                text="Оновити з Outlook",
+                text=self._t("btn_refresh_stores"),
                 command=self._load_stores_async,
                 variant="subtle",
                 padx=10,
@@ -1514,18 +1593,18 @@ class SettingsWindow:
         c1.pack(fill="x", pady=(0, 12))
         tk.Label(
             self.stores_frame,
-            text="Завантаження списку скриньок...",
+            text=self._t("ol_loading_stores"),
             font=(UI_FONT, 9),
             bg=BG_CARD,
             fg=INK_MUTED,
         ).pack(anchor="w")
 
         # Card 2: Digest Destination & Scope
-        c2, b2 = _make_card(f, title="Формат і папка дайджесту", pad=(16, 14))
+        c2, b2 = _make_card(f, title=self._t("ol_card_fmt"), pad=(16, 14))
         c2.pack(fill="x", pady=(0, 12))
         b2.columnconfigure(1, weight=1)
 
-        tk.Label(b2, text="Формат звіту", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+        tk.Label(b2, text=self._t("ol_lbl_fmt"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
             row=0, column=0, sticky="w", pady=5
         )
         self.scope_var = tk.StringVar(value=ol_cfg.get("digest_scope", "combined"))
@@ -1533,20 +1612,20 @@ class SettingsWindow:
         scope_frame.grid(row=0, column=1, sticky="w", pady=5, padx=(12, 0))
         ttk.Radiobutton(
             scope_frame,
-            text="Один спільний (рекомендовано)",
+            text=self._t("ol_scope_combined"),
             variable=self.scope_var,
             value="combined",
             style="Card.TRadiobutton",
         ).pack(side="left", padx=(0, 14))
         ttk.Radiobutton(
             scope_frame,
-            text="Окремий у кожній скриньці",
+            text=self._t("ol_scope_per"),
             variable=self.scope_var,
             value="per_mailbox",
             style="Card.TRadiobutton",
         ).pack(side="left")
 
-        tk.Label(b2, text="Скринька / Папка", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+        tk.Label(b2, text=self._t("ol_lbl_dest"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
             row=1, column=0, sticky="w", pady=6
         )
         dest_frame = tk.Frame(b2, bg=BG_CARD)
@@ -1559,16 +1638,16 @@ class SettingsWindow:
         ttk.Entry(dest_frame, textvariable=self.digest_folder_var, width=18).grid(row=0, column=1)
 
         # Card 3: Depth & Filters
-        c3, b3 = _make_card(f, title="Глибина та фільтри листів", pad=(16, 14))
+        c3, b3 = _make_card(f, title=self._t("ol_card_filters"), pad=(16, 14))
         c3.pack(fill="x", pady=(0, 12))
         b3.columnconfigure(1, weight=1)
 
         lim_frame = tk.Frame(b3, bg=BG_CARD)
         lim_frame.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
-        tk.Label(lim_frame, text="Глибина (годин):", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).pack(side="left")
+        tk.Label(lim_frame, text=self._t("ol_lbl_hours"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).pack(side="left")
         self.lookback_var = tk.StringVar(value=str(ol_cfg.get("lookback_hours", 24)))
         ttk.Entry(lim_frame, textvariable=self.lookback_var, width=7).pack(side="left", padx=(8, 20))
-        tk.Label(lim_frame, text="Макс. листів зі скриньки:", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).pack(
+        tk.Label(lim_frame, text=self._t("ol_lbl_max"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).pack(
             side="left"
         )
         self.max_emails_var = tk.StringVar(value=str(ol_cfg.get("max_emails_per_store", 50)))
@@ -1581,16 +1660,16 @@ class SettingsWindow:
         chk_frame = tk.Frame(b3, bg=BG_CARD)
         chk_frame.grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 8))
         ttk.Checkbutton(
-            chk_frame, text="Лише непрочитані", variable=self.only_unread_var, style="Card.TCheckbutton"
+            chk_frame, text=self._t("chk_unread"), variable=self.only_unread_var, style="Card.TCheckbutton"
         ).pack(side="left", padx=(0, 16))
         ttk.Checkbutton(
-            chk_frame, text="Пропускати листи з відповіддю", variable=self.skip_replied_var, style="Card.TCheckbutton"
+            chk_frame, text=self._t("chk_skip_replied"), variable=self.skip_replied_var, style="Card.TCheckbutton"
         ).pack(side="left", padx=(0, 16))
         ttk.Checkbutton(
-            chk_frame, text="Відсіювати розсилки", variable=self.skip_bulk_var, style="Card.TCheckbutton"
+            chk_frame, text=self._t("chk_skip_bulk"), variable=self.skip_bulk_var, style="Card.TCheckbutton"
         ).pack(side="left")
 
-        tk.Label(b3, text="Ігнорувати відправників", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+        tk.Label(b3, text=self._t("ol_lbl_exclude"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
             row=2, column=0, sticky="w", pady=4
         )
         self.exclude_senders_var = tk.StringVar(value=", ".join(ol_cfg.get("exclude_senders", [])))
@@ -1599,8 +1678,8 @@ class SettingsWindow:
         # Card 4: Protocol trust
         c4, b4 = _make_card(
             f,
-            title="Довірений протокол aimail://",
-            subtitle="Вимикає вікно підтвердження безпеки Outlook при кліку «Відкрити →» (потрібен 1 перезапуск Outlook)",
+            title=self._t("ol_card_trust"),
+            subtitle=self._t("ol_card_trust_sub"),
             pad=(16, 12),
         )
         c4.pack(fill="x")
@@ -1609,7 +1688,7 @@ class SettingsWindow:
         trust_row.pack(fill="x")
         _FlatButton(
             trust_row,
-            text="Задіяти trust_aimail_protocol",
+            text=self._t("btn_trust_apply"),
             command=self._apply_trust_protocol,
             variant="secondary",
             padx=12,
@@ -1618,7 +1697,7 @@ class SettingsWindow:
         ).pack(side="left")
         _FlatButton(
             trust_row,
-            text="Видалити",
+            text=self._t("btn_trust_remove"),
             command=self._remove_trust_protocol,
             variant="subtle",
             padx=12,
@@ -1636,9 +1715,9 @@ class SettingsWindow:
 
     def _refresh_trust_status(self) -> None:
         if is_aimail_protocol_trusted():
-            self.trust_status_lbl.configure(text="Активовано", bg=SEM_OK_BG, fg=SEM_OK)
+            self.trust_status_lbl.configure(text=self._t("trust_on"), bg=SEM_OK_BG, fg=SEM_OK)
         else:
-            self.trust_status_lbl.configure(text="Не активовано", bg="#F1F5F9", fg=INK_MUTED)
+            self.trust_status_lbl.configure(text=self._t("trust_off"), bg="#F1F5F9", fg=INK_MUTED)
 
     def _apply_trust_protocol(self) -> None:
         ok, msg = apply_trust_aimail_protocol()
@@ -1649,6 +1728,8 @@ class SettingsWindow:
         ok, msg = remove_trust_aimail_protocol()
         self._refresh_trust_status()
         (messagebox.showinfo if ok else messagebox.showerror)(APP_NAME, msg)
+        self._refresh_trust_status()
+        self.root.after(2000, self._refresh_trust_status)
 
     # -----------------------------------------------------------------------
     # Page 4: Schedule & Autostart
@@ -1659,35 +1740,35 @@ class SettingsWindow:
 
         _make_page_header(
             f,
-            "Розклад і Автозапуск",
-            "Керування фоновим монітором у треї Windows та часом щоденних дайджестів",
+            self._t("sc_title"),
+            self._t("sc_sub"),
         ).pack(fill="x", pady=(0, 14))
 
-        c1, b1 = _make_card(f, title="Автоматична перевірка", pad=(16, 14))
+        c1, b1 = _make_card(f, title=self._t("sc_card_auto"), pad=(16, 14))
         c1.pack(fill="x", pady=(0, 12))
         b1.columnconfigure(1, weight=1)
 
         self.on_start_var = tk.BooleanVar(value=bool(sc.get("check_on_outlook_start", True)))
         ttk.Checkbutton(
             b1,
-            text="Запускати перевірку автоматично при відкритті Outlook",
+            text=self._t("chk_on_start"),
             variable=self.on_start_var,
             style="Card.TCheckbutton",
         ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
 
-        tk.Label(b1, text="Затримка після старту Outlook (сек)", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+        tk.Label(b1, text=self._t("sc_lbl_delay"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
             row=1, column=0, sticky="w", pady=6
         )
         self.delay_var = tk.StringVar(value=str(sc.get("outlook_start_delay_sec", 45)))
         ttk.Entry(b1, textvariable=self.delay_var, width=10).grid(row=1, column=1, sticky="w", pady=6, padx=(12, 0))
 
-        tk.Label(b1, text="Розклад перевірок (ГГ:ХХ через кому)", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+        tk.Label(b1, text=self._t("sc_lbl_times"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
             row=2, column=0, sticky="w", pady=6
         )
         self.times_var = tk.StringVar(value=", ".join(sc.get("times", ["09:00", "17:00"])))
         ttk.Entry(b1, textvariable=self.times_var).grid(row=2, column=1, sticky="ew", pady=6, padx=(12, 0))
 
-        tk.Label(b1, text="Мін. інтервал між перевірками (хв)", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+        tk.Label(b1, text=self._t("sc_lbl_interval"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
             row=3, column=0, sticky="w", pady=6
         )
         self.min_interval_var = tk.StringVar(value=str(sc.get("min_interval_minutes", 30)))
@@ -1695,40 +1776,44 @@ class SettingsWindow:
             row=3, column=1, sticky="w", pady=6, padx=(12, 0)
         )
 
-        c2, b2 = _make_card(f, title="Система Windows та оновлення", pad=(16, 14))
+        c2, b2 = _make_card(f, title=self._t("sc_card_win"), pad=(16, 14))
         c2.pack(fill="x")
 
         self.autostart_var = tk.BooleanVar(value=bool(sc.get("autostart_windows", True)))
         ttk.Checkbutton(
             b2,
-            text="Запускати AI Mail Checker автоматично разом із Windows (у системному треї)",
+            text=self._t("chk_autostart"),
             variable=self.autostart_var,
             style="Card.TCheckbutton",
         ).pack(anchor="w")
         tk.Label(
             b2,
-            text="Програма працює тихо в треї й відстежує запуск Classic Outlook без зайвого навантаження.",
+            text=self._t("sc_autostart_hint"),
             font=(UI_FONT, 8),
             bg=BG_CARD,
             fg=INK_MUTED,
             anchor="w",
+            wraplength=self._s(520),
+            justify="left",
         ).pack(anchor="w", pady=(3, 10), padx=(22, 0))
 
         upd_cfg = self.cfg.get("updates", {})
         self.auto_update_var = tk.BooleanVar(value=bool(upd_cfg.get("auto_check", True)))
         ttk.Checkbutton(
             b2,
-            text="Автоматично перевіряти оновлення (GitHub Releases)",
+            text=self._t("chk_auto_upd"),
             variable=self.auto_update_var,
             style="Card.TCheckbutton",
         ).pack(anchor="w")
         tk.Label(
             b2,
-            text="При виході нової версії покаже сповіщення та дозволить оновитись у 1 клік без втрати налаштувань.",
+            text=self._t("sc_upd_hint"),
             font=(UI_FONT, 8),
             bg=BG_CARD,
             fg=INK_MUTED,
             anchor="w",
+            wraplength=self._s(520),
+            justify="left",
         ).pack(anchor="w", pady=(3, 0), padx=(22, 0))
 
     # -----------------------------------------------------------------------
@@ -1740,8 +1825,8 @@ class SettingsWindow:
 
         _make_page_header(
             f,
-            "Критерії аналізу (Промпт)",
-            "Мова дайджесту та правила відбору термінових листів, рахунків і спаму",
+            self._t("pr_title"),
+            self._t("pr_sub"),
         ).pack(fill="x", pady=(0, 14))
 
         c1, b1 = _make_card(f, pad=(16, 14))
@@ -1751,20 +1836,22 @@ class SettingsWindow:
 
         top = tk.Frame(b1, bg=BG_CARD)
         top.grid(row=0, column=0, sticky="ew", pady=(0, 10))
-        tk.Label(top, text="Мова дайджесту:", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).pack(side="left")
-        cur_lang = normalize_lang_code(pr.get("language", "uk"))
+        tk.Label(top, text=self._t("pr_lbl_lang"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).pack(side="left")
+        cur_lang = normalize_lang_code(pr.get("language", self._lang))
         self.lang_var = tk.StringVar(value=LANG_CODE_TO_LABEL.get(cur_lang, LANGUAGE_CHOICES[0][1]))
-        ttk.Combobox(
+        lang_combo = ttk.Combobox(
             top,
             textvariable=self.lang_var,
             values=[lbl for _, lbl in LANGUAGE_CHOICES],
             state="readonly",
-            width=20,
-        ).pack(side="left", padx=(8, 0))
+            width=22,
+        )
+        lang_combo.pack(side="left", padx=(8, 0))
+        lang_combo.bind("<<ComboboxSelected>>", self._on_language_changed)
 
         _FlatButton(
             top,
-            text="Стандартний промпт",
+            text=self._t("btn_reset_prompt"),
             command=self._reset_prompt,
             variant="subtle",
             padx=12,
@@ -1773,7 +1860,7 @@ class SettingsWindow:
 
         tk.Label(
             b1,
-            text="Інструкції для ШІ (що вважати терміновим, що виділяти в рахунки, що ігнорувати):",
+            text=self._t("pr_lbl_instr"),
             font=(UI_FONT, 8),
             bg=BG_CARD,
             fg=INK_MUTED,
@@ -1826,7 +1913,7 @@ class SettingsWindow:
         if err:
             tk.Label(
                 self.stores_frame,
-                text=f"Не вдалося прочитати Outlook: {err}",
+                text=self._t("ol_read_err", err=err),
                 font=(UI_FONT, 9),
                 bg=BG_CARD,
                 fg=SEM_ERR,
@@ -1834,10 +1921,11 @@ class SettingsWindow:
                 justify="left",
             ).pack(anchor="w")
             return
+        self._cached_stores = list(stores)
         if not stores:
             tk.Label(
                 self.stores_frame,
-                text="Скриньок не знайдено.",
+                text=self._t("ol_no_stores"),
                 font=(UI_FONT, 9),
                 bg=BG_CARD,
                 fg=INK_MUTED,
@@ -1851,9 +1939,9 @@ class SettingsWindow:
             names.append(name)
             var = tk.BooleanVar(value=(name in saved) if saved else True)
             self.store_vars[name] = var
-            suffix = f" ({s['inbox_count']} листів у Вхідних)" if s["has_inbox"] else " (без Вхідних)"
+            suffix = self._t("ol_inbox_cnt", n=s["inbox_count"]) if s["has_inbox"] else self._t("ol_no_inbox")
             if s["is_default"]:
-                suffix += " [Основна]"
+                suffix += self._t("ol_default_tag")
             ttk.Checkbutton(
                 self.stores_frame,
                 text=f"{name}{suffix}",
@@ -1915,10 +2003,10 @@ class SettingsWindow:
                 set_windows_autostart(cfg["schedule"]["autostart_windows"])
             except Exception as reg_exc:
                 messagebox.showwarning(APP_NAME, f"Налаштування збережено, але автозапуск не оновлено: {reg_exc}")
-            self._set_status("Налаштування збережено.", kind="ok")
+            self._set_status(self._t("status_saved"), kind="ok")
             self._refresh_home_summary()
         except Exception as exc:
-            messagebox.showerror(APP_NAME, f"Помилка збереження: {exc}")
+            messagebox.showerror(APP_NAME, str(exc))
 
     def _test_ai_async(self) -> None:
         try:
@@ -1927,7 +2015,7 @@ class SettingsWindow:
             messagebox.showerror(APP_NAME, str(exc))
             return
         self.btn_test_ai.configure(state="disabled")
-        self.ai_test_lbl.configure(text="Перевірка підключення...", fg=INK_BODY)
+        self.ai_test_lbl.configure(text=self._t("ai_testing"), fg=INK_BODY)
 
         def worker() -> None:
             ok, msg = test_connection(cfg)
@@ -1936,6 +2024,8 @@ class SettingsWindow:
             def _done() -> None:
                 self.btn_test_ai.configure(state="normal")
                 self.ai_test_lbl.configure(text=msg, fg=color)
+                if ok and not self._loaded_models:
+                    self._load_models_async()
 
             self.root.after(0, _done)
 
@@ -1999,14 +2089,16 @@ class SettingsWindow:
 
     def _show_update_banner(self, info: UpdateInfo) -> None:
         self._available_update = info
-        self.update_title_var.set(f"Доступне оновлення v{info.latest_version} (поточна v{info.current_version})")
+        self.update_title_var.set(
+            self._t("upd_title", latest=info.latest_version, current=info.current_version)
+        )
         if not self.update_banner.winfo_ismapped():
             self.update_banner.pack(fill="x", pady=(0, 9), before=self._home_act_card)
 
     def _check_updates_async(self, silent: bool = False) -> None:
         if not silent:
             self.btn_check_update.configure(state="disabled")
-            self._set_status("Перевірка оновлень на GitHub...", kind="busy")
+            self._set_status(self._t("upd_checking"), kind="busy")
 
         def worker() -> None:
             try:
@@ -2022,26 +2114,26 @@ class SettingsWindow:
             self.btn_check_update.configure(state="normal")
         if err:
             if not silent:
-                self._set_status("Не вдалося перевірити оновлення.", kind="error")
-                messagebox.showerror(APP_NAME, f"Помилка перевірки оновлень:\n{err}")
+                self._set_status(self._t("upd_err"), kind="error")
+                messagebox.showerror(APP_NAME, self._t("upd_err_box", err=err))
             return
         if info is None:
             return
         if info.has_update:
             self._show_update_banner(info)
             if not silent:
-                self._set_status(f"Доступне оновлення v{info.latest_version}!", kind="ok")
+                self._set_status(self._t("upd_found_status", v=info.latest_version), kind="ok")
                 self._select_page("home")
         elif not silent:
-            self._set_status(f"У вас актуальна версія v{__version__}.", kind="ok")
-            messagebox.showinfo(APP_NAME, f"У вас встановлена остання версія {APP_NAME} v{__version__}.")
+            self._set_status(self._t("upd_latest_status", v=__version__), kind="ok")
+            messagebox.showinfo(APP_NAME, self._t("upd_latest_box", app=APP_NAME, v=__version__))
 
     def _install_update_async(self) -> None:
         info = self._available_update
         if not info:
             return
-        self.btn_install_update.configure(state="disabled", text="Завантаження...")
-        self._set_status(f"Завантаження оновлення v{info.latest_version}...", kind="busy")
+        self.btn_install_update.configure(state="disabled", text="0%")
+        self._set_status(self._t("upd_downloading", v=info.latest_version), kind="busy")
         self.progress.pack(side="left", padx=(12, 0))
         self.progress.start(12)
 
@@ -2063,17 +2155,17 @@ class SettingsWindow:
         self.progress.stop()
         self.progress.pack_forget()
         if err:
-            self.btn_install_update.configure(state="normal", text="Оновити зараз")
-            self._set_status("Помилка оновлення.", kind="error")
-            messagebox.showerror(APP_NAME, f"Не вдалося оновити програму:\n{err}")
+            self.btn_install_update.configure(state="normal", text=self._t("btn_upd_now"))
+            self._set_status(self._t("upd_fail_status"), kind="error")
+            messagebox.showerror(APP_NAME, self._t("upd_fail_box", err=err))
             return
         if will_restart:
-            self._set_status("Перезапуск для завершення оновлення...", kind="ok")
+            self._set_status(self._t("upd_restarting"), kind="ok")
             # Exit immediately without a blocking messagebox so PyInstaller cleans up %TEMP%\_MEI cleanly
             self.root.after(150, self.root.destroy)
         else:
-            self.btn_install_update.configure(state="normal", text="Оновити зараз")
-            self._set_status("Відкрито сторінку релізу.", kind="ok")
+            self.btn_install_update.configure(state="normal", text=self._t("btn_upd_now"))
+            self._set_status(self._t("status_ready"), kind="ok")
             messagebox.showinfo(APP_NAME, msg)
 
     def run(self) -> None:
@@ -2109,9 +2201,15 @@ class InstallerWindow:
         )
         self.installed_ok = False
         self.installed_path: Optional[Any] = None
+        self._lang = self._detect_installer_lang()
 
         self.root = tk.Tk()
-        self.root.title(f"Встановлення {APP_NAME} v{__version__}")
+        win_title = (
+            self._t("inst_title_upd", app=APP_NAME)
+            if self.already_installed
+            else self._t("inst_title_new", app=APP_NAME)
+        )
+        self.root.title(f"{win_title} v{__version__}")
         self.root.configure(bg=BG_CANVAS)
 
         self._icon_photos: List[ImageTk.PhotoImage] = []
@@ -2165,7 +2263,21 @@ class InstallerWindow:
 
         self._configure_styles()
         self._build_ui()
-        self._install_clipboard_helpers()
+
+    def _detect_installer_lang(self) -> str:
+        cfg_file = self.install_dir / "config.json"
+        if cfg_file.exists():
+            try:
+                data = json.loads(cfg_file.read_text(encoding="utf-8"))
+                lang = data.get("prompt", {}).get("language")
+                if lang:
+                    return normalize_lang_code(str(lang))
+            except Exception:
+                pass
+        return detect_windows_lang()
+
+    def _t(self, key: str, **kw: Any) -> str:
+        return tr(self._lang, key, **kw)
 
     def _s(self, px: int) -> int:
         return int(round(px * self._dpi_scale))
@@ -2210,7 +2322,7 @@ class InstallerWindow:
 
         tk.Label(
             footer,
-            text=f"v{__version__} · Поточний користувач (без прав адміна)",
+            text=self._t("inst_footer", v=__version__),
             font=(UI_FONT, 8),
             bg=BG_CARD,
             fg=INK_MUTED,
@@ -2219,7 +2331,7 @@ class InstallerWindow:
         self.btn_bar = tk.Frame(footer, bg=BG_CARD)
         self.btn_bar.pack(side="right")
 
-        action_label = "Оновити / Встановити" if self.already_installed else "Встановити"
+        action_label = self._t("inst_btn_update") if self.already_installed else self._t("inst_btn_install")
         self.btn_install = _FlatButton(
             self.btn_bar,
             text=action_label,
@@ -2232,7 +2344,7 @@ class InstallerWindow:
 
         self.btn_cancel = _FlatButton(
             self.btn_bar,
-            text="Скасувати",
+            text=self._t("inst_btn_cancel"),
             command=self.root.destroy,
             variant="secondary",
             padx=14,
@@ -2249,7 +2361,9 @@ class InstallerWindow:
         b_txt = tk.Frame(banner, bg=BRAND_NAVY)
         b_txt.pack(side="left", fill="x", expand=True)
         title_txt = (
-            f"Оновлення {APP_NAME}" if self.already_installed else f"Встановлення {APP_NAME}"
+            self._t("inst_title_upd", app=APP_NAME)
+            if self.already_installed
+            else self._t("inst_title_new", app=APP_NAME)
         )
         tk.Label(
             b_txt,
@@ -2261,7 +2375,7 @@ class InstallerWindow:
         ).pack(anchor="w")
         tk.Label(
             b_txt,
-            text=f"Версія {__version__} · Локальний ШІ-дайджест для Classic Outlook",
+            text=self._t("inst_sub", v=__version__),
             font=(UI_FONT, 9),
             bg=BRAND_NAVY,
             fg="#CBD5E1",
@@ -2273,15 +2387,15 @@ class InstallerWindow:
         body.pack(fill="both", expand=True)
 
         # Card 1: Installation details
-        info_card, info_body = _make_card(body, title="Що буде виконано", pad=(14, 11))
+        info_card, info_body = _make_card(body, title=self._t("inst_card_info"), pad=(14, 11))
         info_card.pack(fill="x", pady=(0, 10))
         info_body.columnconfigure(1, weight=1)
 
         rows = [
-            ("Папка:", str(self.install_dir)),
-            ("Компоненти:", "Ярлики в меню «Пуск», протокол aimail:// та Office Trusted Protocols"),
-            ("Видалення:", "Доступне через «Програми та засоби» Windows"),
-            ("Дані:", "Листи Outlook та існуючий config.json залишаться недоторканими"),
+            (self._t("inst_k_dir"), str(self.install_dir)),
+            (self._t("inst_k_comp"), self._t("inst_v_comp")),
+            (self._t("inst_k_uninst"), self._t("inst_v_uninst")),
+            (self._t("inst_k_data"), self._t("inst_v_data")),
         ]
         for r_idx, (k_txt, v_txt) in enumerate(rows):
             tk.Label(
@@ -2304,13 +2418,13 @@ class InstallerWindow:
             ).grid(row=r_idx, column=1, sticky="w", pady=2)
 
         # Card 2: Options
-        self.opts_card, opts_body = _make_card(body, title="Параметри запуску", pad=(14, 10))
+        self.opts_card, opts_body = _make_card(body, title=self._t("inst_card_opts"), pad=(14, 10))
         self.opts_card.pack(fill="x", pady=(0, 10))
 
         self.autostart_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
             opts_body,
-            text="Запускати AI Mail Checker автоматично разом із Windows (у треї)",
+            text=self._t("chk_autostart"),
             variable=self.autostart_var,
             style="Card.TCheckbutton",
         ).pack(anchor="w")
@@ -2318,16 +2432,16 @@ class InstallerWindow:
         self.open_settings_var = tk.BooleanVar(value=not self.already_installed)
         ttk.Checkbutton(
             opts_body,
-            text="Відкрити вікно налаштувань після встановлення",
+            text=self._t("inst_chk_settings"),
             variable=self.open_settings_var,
             style="Card.TCheckbutton",
         ).pack(anchor="w", pady=(3, 0))
 
         # Card 3: Progress card (hidden until Install clicked)
-        self.prog_card, prog_body = _make_card(body, title="Хід встановлення", pad=(14, 11))
+        self.prog_card, prog_body = _make_card(body, title=self._t("inst_card_prog"), pad=(14, 11))
         prog_top = tk.Frame(prog_body, bg=BG_CARD)
         prog_top.pack(fill="x", pady=(0, 6))
-        self.step_var = tk.StringVar(value="Підготовка до встановлення...")
+        self.step_var = tk.StringVar(value=self._t("inst_prep"))
         self.step_lbl = tk.Label(
             prog_top,
             textvariable=self.step_var,
@@ -2374,11 +2488,11 @@ class InstallerWindow:
         self.step_var.set(text)
 
     def _start_install(self) -> None:
-        self.btn_install.configure(state="disabled", text="Встановлення...")
+        self.btn_install.configure(state="disabled", text="...")
         self.btn_cancel.configure(state="disabled")
         self.opts_card.pack_forget()
         self.prog_card.pack(fill="x", pady=(0, 10))
-        self._update_progress(5, "Підготовка до встановлення...")
+        self._update_progress(5, self._t("inst_prep"))
 
         enable_autostart = bool(self.autostart_var.get())
 
@@ -2401,27 +2515,27 @@ class InstallerWindow:
     def _on_finished(self, inst_dir: Optional[Any], err: Optional[str]) -> None:
         if err:
             self.step_lbl.configure(fg=SEM_ERR)
-            self.step_var.set("Помилка під час встановлення.")
+            self.step_var.set(self._t("st_error"))
             self.done_hint_lbl.configure(fg=SEM_ERR)
             self.done_hint_var.set(err)
-            self.btn_install.configure(state="normal", text="Спробувати ще раз")
-            self.btn_cancel.configure(state="normal", text="Закрити")
+            self.btn_install.configure(state="normal", text=self._t("inst_btn_install"))
+            self.btn_cancel.configure(state="normal", text=self._t("btn_close"))
             return
 
         self.installed_ok = True
         self.installed_path = inst_dir
-        self._update_progress(100, f"{APP_NAME} v{__version__} успішно встановлено!")
+        self._update_progress(100, self._t("inst_done_msg", app=APP_NAME, v=__version__))
         self.step_lbl.configure(fg=SEM_OK, font=(UI_FONT, 9, "bold"))
         self.done_hint_var.set(
-            "Натисніть «Готово», щоб запустити програму у системному треї."
-            + (" Також відкриється вікно налаштувань." if self.open_settings_var.get() else "")
+            self._t("inst_done_hint")
+            + (self._t("inst_done_hint_cfg") if self.open_settings_var.get() else "")
         )
 
         self.btn_cancel.pack_forget()
         self.btn_install.pack_forget()
         _FlatButton(
             self.btn_bar,
-            text="Готово",
+            text=self._t("inst_btn_done"),
             command=self._finish_and_launch,
             variant="primary",
             padx=22,
@@ -2496,6 +2610,13 @@ class TrayMonitor:
         self._current_state: str = ""
         self._last_unread_poll: float = 0.0
         self._last_update_poll: float = 0.0
+
+    def _t(self, key: str, **kw: Any) -> str:
+        try:
+            lang = load_config().get("prompt", {}).get("language", "uk")
+        except Exception:
+            lang = "uk"
+        return tr(lang, key, **kw)
 
     def _set_state(self, state: str, tooltip: str) -> None:
         if self._icon is None:
@@ -2777,16 +2898,18 @@ class TrayMonitor:
             pass
 
         menu = pystray.Menu(
-            pystray.MenuItem(f"Відкрити {APP_NAME}", self._open_settings, default=True),
-            pystray.MenuItem("Відкрити AI Digest в Outlook", self._open_digest_in_outlook),
+            pystray.MenuItem(lambda _i: self._t("tray_open", app=APP_NAME), self._open_settings, default=True),
+            pystray.MenuItem(lambda _i: self._t("tray_digest"), self._open_digest_in_outlook),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Перевірити останні (нові)", lambda i, it: self.trigger_check("manual_new")),
-            pystray.MenuItem("Перевірити всі за період", lambda i, it: self.trigger_check("manual_all", ignore_seen=True)),
+            pystray.MenuItem(lambda _i: self._t("tray_new"), lambda i, it: self.trigger_check("manual_new")),
+            pystray.MenuItem(
+                lambda _i: self._t("tray_all"), lambda i, it: self.trigger_check("manual_all", ignore_seen=True)
+            ),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Перевірити оновлення", self._manual_check_update),
-            pystray.MenuItem("Відкрити логи", self._open_logs),
+            pystray.MenuItem(lambda _i: self._t("tray_update"), self._manual_check_update),
+            pystray.MenuItem(lambda _i: self._t("tray_logs"), self._open_logs),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Вихід", self._quit),
+            pystray.MenuItem(lambda _i: self._t("tray_exit"), self._quit),
         )
         self._icon = pystray.Icon("ai_mail_checker", _load_tray_icon("idle"), f"{APP_NAME} — очікує Outlook", menu)
         self._current_state = "idle"

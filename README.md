@@ -1,4 +1,4 @@
-# AIMC — AI Mail Checker `v0.6.6`
+# AIMC — AI Mail Checker `v0.6.7`
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Server%20RDS-0F2942?style=flat-square)
 ![Outlook](https://img.shields.io/badge/Outlook-Classic%202010--365-0284C7?style=flat-square)
