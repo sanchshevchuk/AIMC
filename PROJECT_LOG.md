@@ -4,6 +4,16 @@
 
 ---
 
+## v0.6.3 (2026-12-13) — Silent Auto-Update Swap & Auto-Selected Digest Mailbox
+
+### Fixed & Improved
+- **Zero Console Flash During Auto-Update & Uninstall (`src/updater.py`, `src/core.py`):**
+  - Removed `DETACHED_PROCESS` and replaced `timeout` with hidden `ping` + `STARTF_USESHOWWINDOW` (`SW_HIDE`) so swapping `AIMailChecker.exe` never flashes a console window.
+- **Auto-Selected Target Mailbox for `AI Digest` (`src/core.py`, `src/ui.py`):**
+  - During installation (and in Settings when stores load), automatically selects the default Classic Outlook mailbox for `AI Digest` whenever `target_store` is empty, without overwriting an already configured mailbox.
+
+---
+
 ## v0.6.2 (2026-12-13) — Direct "Get API" Button in AI Provider Settings
 
 ### New & Improved

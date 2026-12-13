@@ -213,21 +213,20 @@ def download_and_launch_update(
     # Stop background tray cleanly before swapping the executable
     signal_running_tray_to_stop(wait_sec=1.0)
 
-    # Create a tiny self-deleting Windows helper script to swap .exe and relaunch
+    # Create a tiny self-deleting Windows helper script to swap .exe and relaunch silently
     # config.json, state.json, and logs/ remain completely untouched!
     pid = os.getpid()
     helper_path = Path(tempfile.gettempdir()) / f"aimc_update_{pid}.cmd"
     reopen_line = f'start "" "{current_exe}" --settings\r\n' if reopen_settings else ""
     script = (
         "@echo off\r\n"
-        "chcp 65001 >nul\r\n"
         "setlocal\r\n"
         f'set "SRC={staged_exe}"\r\n'
         f'set "DST={current_exe}"\r\n'
         "for /L %%i in (1,1,30) do (\r\n"
         '  move /Y "%SRC%" "%DST%" >nul 2>&1\r\n'
         "  if not errorlevel 1 goto :launched\r\n"
-        "  timeout /t 1 /nobreak >nul\r\n"
+        "  ping 127.0.0.1 -n 2 >nul 2>&1\r\n"
         ")\r\n"
         "goto :cleanup\r\n"
         ":launched\r\n"
@@ -238,11 +237,17 @@ def download_and_launch_update(
     )
     helper_path.write_text(script, encoding="utf-8")
 
-    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 0  # SW_HIDE
     subprocess.Popen(
         ["cmd.exe", "/c", str(helper_path)],
         cwd=str(get_app_dir()),
-        creationflags=creation_flags,
+        startupinfo=si,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         close_fds=True,
     )
     logger.info("Staged update v%s -> %s; helper launched.", info.latest_version, current_exe)

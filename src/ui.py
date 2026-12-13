@@ -1734,7 +1734,17 @@ class SettingsWindow:
                 variable=var,
                 style="Card.TCheckbutton",
             ).pack(anchor="w", pady=1)
-        self.target_store_combo["values"] = [""] + names
+        self.target_store_combo["values"] = names
+        if not self.target_store_var.get().strip() and stores:
+            default_name = next((s["display_name"] for s in stores if s.get("is_default") and s.get("has_inbox")), "")
+            if not default_name:
+                default_name = next((s["display_name"] for s in stores if s.get("is_default")), "")
+            if not default_name:
+                default_name = next((s["display_name"] for s in stores if s.get("has_inbox")), "")
+            if not default_name:
+                default_name = names[0]
+            self.target_store_var.set(default_name)
+            self.cfg.setdefault("outlook", {})["target_store"] = default_name
 
     def _collect_config(self) -> Dict[str, Any]:
         cfg = copy.deepcopy(self.cfg)

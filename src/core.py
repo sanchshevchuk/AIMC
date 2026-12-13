@@ -563,16 +563,42 @@ def install_per_user(
             pass
 
     cfg_file = install_dir / "config.json"
+    existing_cfg: Dict[str, Any] = copy.deepcopy(DEFAULT_CONFIG)
     if cfg_file.exists():
         try:
             with open(cfg_file, "r", encoding="utf-8") as f:
-                existing_cfg = json.load(f)
-            if isinstance(existing_cfg, dict):
-                existing_cfg.setdefault("schedule", {})["autostart_windows"] = bool(enable_autostart)
-                with open(cfg_file, "w", encoding="utf-8") as f:
-                    json.dump(existing_cfg, f, ensure_ascii=False, indent=2)
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                existing_cfg = _deep_merge(DEFAULT_CONFIG, loaded)
         except Exception as exc:
-            logger.warning("Failed to sync autostart_windows in config.json: %s", exc)
+            logger.warning("Failed to read existing config.json during install: %s", exc)
+
+    existing_cfg.setdefault("schedule", {})["autostart_windows"] = bool(enable_autostart)
+
+    # Auto-detect and pre-fill target_store for AI Digest if not set yet
+    ol_cfg = existing_cfg.setdefault("outlook", {})
+    if not str(ol_cfg.get("target_store") or "").strip():
+        try:
+            from .outlook import list_stores
+
+            stores = list_stores()
+            chosen = next((s["display_name"] for s in stores if s.get("is_default") and s.get("has_inbox")), "")
+            if not chosen:
+                chosen = next((s["display_name"] for s in stores if s.get("is_default")), "")
+            if not chosen:
+                chosen = next((s["display_name"] for s in stores if s.get("has_inbox")), "")
+            if not chosen and stores:
+                chosen = str(stores[0].get("display_name") or "")
+            if chosen:
+                ol_cfg["target_store"] = chosen
+        except Exception as exc:
+            logger.debug("Skipping auto target_store detection during install: %s", exc)
+
+    try:
+        with open(cfg_file, "w", encoding="utf-8") as f:
+            json.dump(existing_cfg, f, ensure_ascii=False, indent=2)
+    except Exception as exc:
+        logger.warning("Failed to write config.json during install: %s", exc)
 
     _report(100, f"{APP_NAME} v{__version__} успішно встановлено!")
 
@@ -623,9 +649,16 @@ def uninstall_per_user(quiet: bool = False) -> bool:
 
     per_user_dir = get_per_user_install_dir()
     if per_user_dir.exists():
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0
         subprocess.Popen(
-            ["cmd", "/c", "timeout", "/t", "2", "/nobreak", ">nul", "&", "rmdir", "/s", "/q", str(per_user_dir)],
+            ["cmd", "/c", "ping", "127.0.0.1", "-n", "3", ">nul", "&", "rmdir", "/s", "/q", str(per_user_dir)],
+            startupinfo=si,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
 
     if not quiet:
