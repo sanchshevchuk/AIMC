@@ -5,6 +5,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.7.5] — 2026-12-13
+
+### Fixed
+- **Authoritative Office Policies Trusted Protocols & Standalone UAC `.reg` Fallback (`src/core.py`, `src/ui.py`):**
+  - Updated `is_aimail_protocol_trusted()` to check only `Software\Policies\Microsoft\Office\{16,15,14}.0\Common\Security\Trusted Protocols\All Applications\aimail:` (`HKCU`/`HKLM`), eliminating false-positive "Active" status when Windows blocked non-elevated writes to `Policies` and only the ignored non-Policies Office key existed.
+  - Updated `apply_trust_aimail_protocol()` to automatically generate a UTF-16 `trust_aimail_protocol.reg` in `%TEMP%` and open Registry Editor (UAC) whenever direct writes to `HKCU\Software\Policies\...` are blocked — works reliably from standalone `AIMailChecker.exe` without requiring an external `.reg` file.
+  - Scheduled delayed status-badge refreshes (`2s`/`5s`) in `SettingsWindow` after UAC confirmation.
+
+---
+
 ## [0.7.4] — 2026-12-13
 
 ### Fixed

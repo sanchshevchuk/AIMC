@@ -574,16 +574,17 @@ def _register_protocol_cmd(open_cmd: str, include_trust: bool = False) -> None:
         winreg.SetValueEx(cmd_key, "", 0, winreg.REG_SZ, open_cmd)
 
     if include_trust:
+        # Classic Outlook honors Trusted Protocols ONLY under Software\Policies\Microsoft\Office\...
         for office_ver in ("16.0", "15.0", "14.0"):
-            for prefix in (
-                rf"Software\Policies\Microsoft\Office\{office_ver}\Common\Security\Trusted Protocols\All Applications\aimail:",
-                rf"Software\Microsoft\Office\{office_ver}\Common\Security\Trusted Protocols\All Applications\aimail:",
-            ):
-                try:
-                    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, prefix):
-                        pass
-                except Exception:
+            prefix = (
+                rf"Software\Policies\Microsoft\Office\{office_ver}\Common\Security"
+                rf"\Trusted Protocols\All Applications\aimail:"
+            )
+            try:
+                with winreg.CreateKey(winreg.HKEY_CURRENT_USER, prefix):
                     pass
+            except Exception:
+                pass
 
 
 def _join_cmd(exe: str, base_args: str, extra: str = "") -> str:
@@ -596,17 +597,33 @@ def register_url_protocol(include_trust: bool = False) -> None:
 
 
 def is_aimail_protocol_trusted() -> bool:
+    """True only when aimail: exists under Office Policies Trusted Protocols (which Outlook actually honors)."""
     for office_ver in ("16.0", "15.0", "14.0"):
-        for subkey in (
-            rf"Software\Policies\Microsoft\Office\{office_ver}\Common\Security\Trusted Protocols\All Applications\aimail:",
-            rf"Software\Microsoft\Office\{office_ver}\Common\Security\Trusted Protocols\All Applications\aimail:",
-        ):
+        subkey = (
+            rf"Software\Policies\Microsoft\Office\{office_ver}\Common\Security"
+            rf"\Trusted Protocols\All Applications\aimail:"
+        )
+        for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
             try:
-                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_READ):
+                with winreg.OpenKey(root, subkey, 0, winreg.KEY_READ):
                     return True
             except OSError:
                 continue
     return False
+
+
+def _write_and_launch_add_trust_reg() -> Path:
+    """Write a UTF-16 .reg file for Office Policies Trusted Protocols and open it for UAC confirmation."""
+    reg_path = Path(tempfile.gettempdir()) / "trust_aimail_protocol.reg"
+    reg_content = (
+        "Windows Registry Editor Version 5.00\r\n\r\n"
+        "[HKEY_CURRENT_USER\\Software\\Policies\\Microsoft\\Office\\16.0\\Common\\Security\\Trusted Protocols\\All Applications\\aimail:]\r\n\r\n"
+        "[HKEY_CURRENT_USER\\Software\\Policies\\Microsoft\\Office\\15.0\\Common\\Security\\Trusted Protocols\\All Applications\\aimail:]\r\n\r\n"
+        "[HKEY_CURRENT_USER\\Software\\Policies\\Microsoft\\Office\\14.0\\Common\\Security\\Trusted Protocols\\All Applications\\aimail:]\r\n"
+    )
+    reg_path.write_text(reg_content, encoding="utf-16")
+    os.startfile(str(reg_path))
+    return reg_path
 
 
 def apply_trust_aimail_protocol() -> Tuple[bool, str]:
@@ -621,18 +638,17 @@ def apply_trust_aimail_protocol() -> Tuple[bool, str]:
     except Exception as exc:
         logger.warning("Direct registry trust_aimail_protocol failed: %s", exc)
 
-    reg_file = get_app_dir() / "trust_aimail_protocol.reg"
-    if reg_file.exists():
-        try:
-            os.startfile(str(reg_file))
-            return (
-                True,
-                "Відкрито файл trust_aimail_protocol.reg — підтвердьте додавання в реєстр та перезапустіть Outlook.",
-            )
-        except Exception as exc:
-            return False, f"Не вдалося застосувати trust_aimail_protocol.reg: {exc}"
-
-    return False, "Не вдалося записати політику Trusted Protocols у реєстр (перевірте права доступу)."
+    # HKCU\Software\Policies requires UAC elevation when protected by Windows;
+    # generate a UTF-16 .reg file in %TEMP% (works even from standalone AIMailChecker.exe).
+    try:
+        _write_and_launch_add_trust_reg()
+        return (
+            True,
+            "Гілка Office Policies захищена Windows — відкрито запит Редактора реєстру для додавання aimail://.\n\n"
+            "Підтвердьте додавання («Так») та перезапустіть Outlook 1 раз.",
+        )
+    except Exception as exc:
+        return False, f"Не вдалося застосувати trust_aimail_protocol.reg: {exc}"
 
 
 def _write_and_launch_remove_trust_reg() -> Path:

@@ -1790,6 +1790,9 @@ class SettingsWindow:
         ok, msg = apply_trust_aimail_protocol()
         self._refresh_trust_status()
         (messagebox.showinfo if ok else messagebox.showerror)(APP_NAME, msg)
+        self._refresh_trust_status()
+        self.root.after(2000, self._refresh_trust_status)
+        self.root.after(5000, self._refresh_trust_status)
 
     def _remove_trust_protocol(self) -> None:
         ok, msg = remove_trust_aimail_protocol()

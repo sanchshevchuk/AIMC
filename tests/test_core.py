@@ -196,6 +196,27 @@ class TestCoreStorageAndSecurity(unittest.TestCase):
             if vbs_arg.exists():
                 vbs_arg.unlink()
 
+    def test_apply_trust_protocol_falls_back_to_temp_reg_when_policies_blocked(self) -> None:
+        launched = []
+        with (
+            patch.object(core, "register_url_protocol"),
+            patch.object(core, "is_aimail_protocol_trusted", return_value=False),
+            patch.object(core.os, "startfile", side_effect=launched.append),
+        ):
+            ok, msg = core.apply_trust_aimail_protocol()
+
+        self.assertTrue(ok)
+        self.assertIn("Policies", msg)
+        self.assertEqual(len(launched), 1)
+        reg_path = Path(launched[0])
+        self.assertTrue(reg_path.exists())
+        content = reg_path.read_text(encoding="utf-16")
+        self.assertIn(
+            "[HKEY_CURRENT_USER\\Software\\Policies\\Microsoft\\Office\\16.0\\Common\\Security\\Trusted Protocols\\All Applications\\aimail:]",
+            content,
+        )
+        reg_path.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()
