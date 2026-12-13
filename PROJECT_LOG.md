@@ -4,6 +4,17 @@
 
 ---
 
+## v0.6.9 (2026-12-13) — Dynamic Gemini 404 Fallback & Uniform Sidebar Labels
+
+### Improved
+- **Dynamic Gemini Model Fallback (`src/ai.py`):**
+  - Removed hardcoded model version lists in favor of Google's rolling aliases (`gemini-flash-lite-latest`, `gemini-flash-latest`).
+  - When a deprecated Gemini model returns `HTTP 404` recommending a replacement (`models/gemini-...`), AIMC automatically extracts and falls back to the suggested model without failing the check.
+- **Uniform Navigation Rail Labels (`src/ui_i18n.py`):**
+  - Standardized all 5 sidebar navigation items across all 10 languages to clean single-word labels without parentheses or mixed punctuation (e.g., `Home · Provider · Outlook · Schedule · Criteria` / `Головна · Провайдер · Outlook · Розклад · Критерії`).
+
+---
+
 ## v0.6.8 (2026-12-13) — Unified "Test Connection & Load Models" Action
 
 ### Improved

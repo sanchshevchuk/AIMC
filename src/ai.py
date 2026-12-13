@@ -34,7 +34,10 @@ RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
 RETRY_DELAYS = (2, 5)
 REQUEST_TIMEOUT_SEC = 45
 MAX_EMAILS_PER_AI_BATCH = 20
-GEMINI_FALLBACK_MODELS = ["gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.5-flash"]
+GEMINI_FALLBACK_MODELS = [
+    "gemini-flash-lite-latest",
+    "gemini-flash-latest",
+]
 
 GEMINI_SKIP_SUBSTRINGS = (
     "image", "tts", "embedding", "aqa", "robotics", "computer-use",
@@ -243,9 +246,16 @@ def _call_gemini(
         payload["generationConfig"]["responseMimeType"] = "application/json"
 
     models_to_try = [model] + [m for m in GEMINI_FALLBACK_MODELS if m != model]
+    tried: set[str] = set()
     first_error: Optional[Exception] = None
+    idx = 0
 
-    for idx, candidate in enumerate(models_to_try):
+    while idx < len(models_to_try):
+        candidate = models_to_try[idx]
+        idx += 1
+        if candidate in tried:
+            continue
+        tried.add(candidate)
         url = f"{base}/models/{candidate}:generateContent"
         try:
             resp = _post_with_retry(
@@ -254,27 +264,35 @@ def _call_gemini(
                 params={"key": api_key},
                 json_payload=payload,
                 timeout=REQUEST_TIMEOUT_SEC,
-                max_retries=len(RETRY_DELAYS) if idx == 0 else 0,
+                max_retries=len(RETRY_DELAYS) if len(tried) == 1 else 0,
             )
             candidates = resp.json().get("candidates") or []
             if not candidates:
                 raise RuntimeError("Gemini API не повернув відповіді.")
-            if idx > 0:
+            if len(tried) > 1:
                 logger.info("Used fallback Gemini model '%s'.", candidate)
             text = "".join(p.get("text", "") for p in candidates[0].get("content", {}).get("parts", []))
             return text, candidate
         except Exception as exc:
-            if idx == 0:
+            if len(tried) == 1:
                 first_error = exc
             err_txt = str(exc)
+            # If Gemini itself recommends a replacement model in a 404 message, try it next automatically
+            if "HTTP 404" in err_txt:
+                suggested = [
+                    m for m in re.findall(r"models/(gemini-[\w.\-]+)", err_txt)
+                    if m != candidate and m not in tried and m not in models_to_try
+                ]
+                for sm in reversed(suggested):
+                    models_to_try.insert(idx, sm)
             should_fallback = (
                 "HTTP 503" in err_txt
                 or "HTTP 429" in err_txt
+                or "HTTP 404" in err_txt
                 or "помилка мережі" in err_txt
-                or (idx > 0 and "HTTP 404" in err_txt)
             )
-            if should_fallback and idx < len(models_to_try) - 1:
-                logger.warning("Gemini '%s' failed (%s), falling back to '%s'", candidate, err_txt[:70], models_to_try[idx + 1])
+            if should_fallback and idx < len(models_to_try):
+                logger.warning("Gemini '%s' failed (%s), falling back to '%s'", candidate, err_txt[:70], models_to_try[idx])
                 continue
             raise first_error if first_error is not None else exc
 
