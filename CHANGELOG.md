@@ -5,6 +5,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.7.1] — 2026-12-13
+
+### Fixed
+- **Chronological AI Input Ordering (`src/ai.py`):** Sorted emails chronologically (oldest → newest) before sending them to the AI so models accurately follow event timelines, follow-ups, and invoice → payment resolutions, while keeping digest sections sorted newest-first for reading.
+- **Newer-Chunk Thread Superseding (`src/ai.py`):** When >20-email chunks overlap on a `ConversationID`, the later (newer) chunk's item cleanly supersedes the older chunk's entry so the latest status and `aimail://` link are preserved.
+
+---
+
 ## [0.7.0] — 2026-12-13
 
 Major security, reliability, and privacy hardening release.

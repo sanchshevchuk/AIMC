@@ -22,7 +22,9 @@ def _make_email(
     conv_id: str = "",
     body: str = "Hello world",
     replied: bool = False,
+    received_time: datetime.datetime | None = None,
 ) -> EmailMessage:
+    rt = received_time or datetime.datetime(2026, 12, 13, 10, 0)
     return EmailMessage(
         entry_id=f"EID_{store_name}_{idx}",
         store_id=f"SID_{store_name}",
@@ -31,8 +33,8 @@ def _make_email(
         sender_name=sender_name,
         sender_email=sender_email,
         subject=subject,
-        received_time=datetime.datetime(2026, 12, 13, 10, 0),
-        received_str="13.12.2026 10:00",
+        received_time=rt,
+        received_str=rt.strftime("%d.%m.%Y %H:%M"),
         to_line="boss@example.com",
         cc_line="",
         unread=True,
@@ -222,6 +224,39 @@ class TestAISecurityAndReliability(unittest.TestCase):
         # Fake path containing openai.com must NOT be treated as official OpenAI host
         self.assertNotIn("response_format", sent_payloads[1])
         self.assertEqual(sent_payloads[1].get("temperature"), 0.0)
+
+    def test_chronological_ai_input_and_newest_first_digest_output(self) -> None:
+        # Input arrives newest-first from Outlook (12:53 then 12:50)
+        newer = _make_email(1, subject="CI fail #2", received_time=datetime.datetime(2026, 12, 13, 12, 53))
+        older = _make_email(2, subject="CI fail #1", received_time=datetime.datetime(2026, 12, 13, 12, 50))
+        seen_order = []
+
+        def fake_analyze(chunk, cfg, model_override=""):
+            seen_order.extend([m.subject for m in chunk])
+            return (
+                {
+                    "overall_summary": "OK",
+                    "urgent": [],
+                    "invoices": [],
+                    "important": [],
+                    "fyi": [
+                        {"email_index": 1, "subject": chunk[0].subject, "summary": "First failure"},
+                        {"email_index": 2, "subject": chunk[1].subject, "summary": "Second failure"},
+                    ],
+                    "skipped_count": 0,
+                },
+                "gemini-3.5-flash-lite",
+            )
+
+        with patch.object(ai, "analyze_emails", side_effect=fake_analyze):
+            res, _ = ai._analyze_and_enrich([newer, older], copy.deepcopy(core.DEFAULT_CONFIG), core._empty_state(), False)
+
+        # AI MUST receive emails chronologically (oldest -> newest)
+        self.assertEqual(seen_order, ["CI fail #1", "CI fail #2"])
+        # Digest section MUST display newest first (12:53 above 12:50)
+        self.assertEqual([it["subject"] for it in res["fyi"]], ["CI fail #2", "CI fail #1"])
+        self.assertEqual(res["fyi"][0]["summary"], "Second failure")
+        self.assertEqual(res["fyi"][1]["summary"], "First failure")
 
     def test_retry_after_header_honored(self) -> None:
         r429 = MagicMock(status_code=429, headers={"Retry-After": "7"}, text="rate limited")
