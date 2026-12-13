@@ -27,4 +27,4 @@ jobs:
         run: ruff check --select E,F,W --ignore E501 main.py src tests
 
       - name: Run test suite
-        run: pytest -v
+        run: python -m pytest -v
