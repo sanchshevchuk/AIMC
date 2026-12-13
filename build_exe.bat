@@ -8,6 +8,7 @@ echo Збірка AIMailChecker.exe з іконками...
   --name "AIMailChecker" ^
   --icon "assets\app.ico" ^
   --add-data "assets;assets" ^
+  --hidden-import "win32timezone" ^
   "main.py"
 echo.
 echo Готово! Файл: dist\AIMailChecker.exe

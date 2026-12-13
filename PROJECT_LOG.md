@@ -4,6 +4,20 @@
 
 ---
 
+## v0.6.5 (2026-12-13) — Critical PyInstaller `win32timezone` Fix & Universal Clipboard
+
+### Fixed & Improved
+- **Fixed Outlook Reading in Portable `.exe` (`src/outlook.py`, `.github/workflows/release.yml`, `build_exe.bat`):**
+  - Added explicit `import win32timezone` and `--hidden-import win32timezone` so PyInstaller bundles `win32timezone` required by `pywin32` COM datetime properties (`ReceivedTime`, `SentOn`).
+  - Import errors during email reading are no longer swallowed silently, and item read errors now log at `WARNING` level.
+- **Layout-Independent Clipboard & Right-Click Menu (`src/ui.py`):**
+  - Fixed `Ctrl+V`, `Ctrl+C`, `Ctrl+X`, and `Ctrl+A` in Tkinter when using non-English keyboard layouts (Ukrainian, Russian, etc.) via virtual keycodes, with automatic newline stripping on single-line inputs.
+  - Added a right-click context menu (`Cut / Copy / Paste / Select All`) on all text inputs plus a dedicated **«Вставити»** button next to the API key field.
+- **Clearer Empty-Result Messages (`src/ai.py`):**
+  - Distinguishes between 0 emails in the lookback window, all emails filtered out, and all emails already analyzed.
+
+---
+
 ## v0.6.4 (2026-12-13) — Zero-Flash `wscript` Self-Updater & PyInstaller `_MEI` Fix
 
 ### Fixed

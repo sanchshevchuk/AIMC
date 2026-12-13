@@ -32,6 +32,7 @@ jobs:
             --name "AIMailChecker" `
             --icon "assets\app.ico" `
             --add-data "assets;assets" `
+            --hidden-import "win32timezone" `
             main.py
 
       - name: Generate SHA-256 checksum

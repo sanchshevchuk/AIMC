@@ -802,7 +802,15 @@ def run_check(
 
         if not emails:
             now_str = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
-            msg = "Нових листів немає"
+            lh = int(ol_cfg.get("lookback_hours", 24))
+            scanned = int(stats.get("scanned_in_window", 0))
+            skipped_seen = int(stats.get("skipped_seen", 0))
+            if scanned == 0:
+                msg = f"За останні {lh} год. листів не знайдено"
+            elif not ignore_seen and skipped_seen > 0:
+                msg = f"Нових листів немає (усі {skipped_seen} за {lh} год. уже проаналізовано)"
+            else:
+                msg = f"За останні {lh} год. переглянуто {scanned} лист., усі відсіяно фільтрами"
             state.update({"last_run_ts": time.time(), "last_run_str": now_str, "last_status": f"{msg} ({now_str})"})
             append_run_history(state, "empty", trigger_label, msg)
             save_state(state)

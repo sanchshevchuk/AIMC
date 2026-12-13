@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pythoncom
 import win32com.client
+import win32timezone  # noqa: F401 — required by pywin32 COM datetime in PyInstaller builds
 
 from .i18n import URGENT_SUBJ_RE, format_days, get_digest_locale, normalize_lang_code
 
@@ -521,8 +522,10 @@ def fetch_recent_emails(
                     store_collected += 1
                     if store_collected >= max_emails_per_store:
                         break
+                except (ImportError, ModuleNotFoundError):
+                    raise
                 except Exception as exc:
-                    logger.debug("Skipping item due to read error: %s", exc)
+                    logger.warning("Skipping item due to read error: %s", exc)
 
                 item = items.GetNext()
 
