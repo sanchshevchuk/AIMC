@@ -408,11 +408,18 @@ def sync_installed_version_meta() -> None:
 
 
 def clean_subprocess_env() -> Dict[str, str]:
-    """Return an environment stripped of PyInstaller _MEI paths so child processes never lock temp dirs."""
+    """Return an environment stripped of PyInstaller 5/6 (_PYI_*, _MEI*) vars so child processes boot cleanly."""
     env = os.environ.copy()
     meipass = getattr(sys, "_MEIPASS", None)
-    for var in ("_MEIPASS2", "TCL_LIBRARY", "TK_LIBRARY", "PYTHONHOME", "PYTHONPATH"):
-        env.pop(var, None)
+    for key in list(env.keys()):
+        upper = key.upper()
+        if upper.startswith(("_PYI_", "_MEI")) or upper in (
+            "TCL_LIBRARY",
+            "TK_LIBRARY",
+            "PYTHONHOME",
+            "PYTHONPATH",
+        ):
+            env.pop(key, None)
     if meipass and "PATH" in env:
         mei_norm = os.path.normcase(os.path.normpath(str(meipass)))
         parts = [

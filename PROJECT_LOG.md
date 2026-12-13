@@ -4,6 +4,14 @@
 
 ---
 
+## v0.6.6 (2026-12-13) — Clean PyInstaller 6 Restart After Self-Update
+
+### Fixed
+- **PyInstaller 6 `_PYI_*` Environment Isolation (`src/core.py`, `src/updater.py`):**
+  - Updated `clean_subprocess_env()` and the `.vbs` self-update helper to strip all PyInstaller 6 bootloader variables (`_PYI_APPLICATION_HOME_DIR`, `_PYI_ARCHIVE_FILE`, `_PYI_PARENT_PROCESS_LEVEL`, `_PYI_SPLASH_IPC`, `_MEI*`), preventing `Failed to load Python DLL ...\_MEI...\python312.dll` when relaunching after an auto-update or installer finish.
+
+---
+
 ## v0.6.5 (2026-12-13) — Critical PyInstaller `win32timezone` Fix & Universal Clipboard
 
 ### Fixed & Improved

@@ -248,6 +248,14 @@ def download_and_launch_update(
         "  WScript.Sleep 500\r\n"
         "Next\r\n"
         "If swapped Then\r\n"
+        "  On Error Resume Next\r\n"
+        '  Set pEnv = sh.Environment("Process")\r\n'
+        '  pEnv.Remove("_PYI_APPLICATION_HOME_DIR")\r\n'
+        '  pEnv.Remove("_PYI_ARCHIVE_FILE")\r\n'
+        '  pEnv.Remove("_PYI_PARENT_PROCESS_LEVEL")\r\n'
+        '  pEnv.Remove("_PYI_SPLASH_IPC")\r\n'
+        '  pEnv.Remove("_MEIPASS2")\r\n'
+        "  On Error GoTo 0\r\n"
         '  sh.CurrentDirectory = fso.GetParentFolderName(dst)\r\n'
         '  sh.Run """" & dst & """ --just-updated", 0, False\r\n'
         f"{reopen_vbs}"
