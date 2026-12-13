@@ -27,6 +27,7 @@ from .core import (
 )
 from .i18n import AI_LANGUAGE_NAMES, normalize_lang_code
 from .outlook import (
+    INVOICE_RESCUE_RE,
     EmailMessage,
     build_digest_email,
     fetch_recent_emails,
@@ -81,6 +82,15 @@ OPENAI_SKIP_SUBSTRINGS = (
     "whisper", "embedding", "moderation", "search", "sora",
 )
 
+_INVOICE_PAID_OR_DUP_RE = re.compile(
+    r"(оплачен|сплачен|погоджен\w*\s+оплат|оплат\w*\s+погоджен|підтверджен\w*\s+оплат|"
+    r"оплат\w*\s+підтверджен|передан\w*\s+на\s+оплат|оплату\s+отримано|дякуємо\s+за\s+оплату|"
+    r"успішн\w*\s+оплат|квитанц|дублююч|дубликат|дублікат|"
+    r"already\s+paid|\bpaid\b|payment\s+(?:received|confirmed|approved|processed)|"
+    r"approved\s+for\s+payment|thank\s+you\s+for\s+your\s+payment|\breceipt\b|\bduplicate\b)",
+    re.IGNORECASE,
+)
+
 JSON_SCHEMA_INSTRUCTIONS = """
 Return your answer STRICTLY as valid JSON (no markdown commentary before or after the JSON) with this structure:
 {
@@ -133,6 +143,7 @@ Return your answer STRICTLY as valid JSON (no markdown commentary before or afte
   "skipped_count": 0
 }
 Inspect EVERY email in the list carefully: NEVER put a real invoice, act, payment request, technical alert, or work request from colleagues/management into skipped_count.
+CRITICAL FOR 'invoices': EVERY email that delivers an invoice, bill, act, or billing statement (e.g. рахунок, рахунок+акт, інформація щодо розрахунків, invoice, billing) with status 'No reply' (and NOT confirmed paid/approved) MUST go into 'invoices' — NEVER into 'fyi' — even if the amount/due date is only inside an attached PDF (leave amount/due_date empty if not shown in text).
 """.strip()
 
 
@@ -717,6 +728,7 @@ def _enrich_with_links(analysis: Dict[str, Any], emails: List[EmailMessage], sta
         analysis[section] = kept
 
     enriched_fyi: List[Dict[str, Any]] = []
+    rescued_invoices: List[Dict[str, Any]] = []
     for item in fyi_list:
         msg = _match_email(item, emails)
         if msg is not None:
@@ -737,8 +749,31 @@ def _enrich_with_links(analysis: Dict[str, Any], emails: List[EmailMessage], sta
                 item["reply_status"] = f"Переслано ({msg.reply_time_str})" if msg.reply_time_str else "Переслано"
             else:
                 item["reply_status"] = "Без відповіді"
+
+            # Rescue unhandled invoices that the AI accidentally placed into FYI (e.g. PDF-only invoices without amount in body)
+            if not msg.replied and not msg.forwarded:
+                is_inv = bool(
+                    INVOICE_RESCUE_RE.search(msg.subject)
+                    or INVOICE_RESCUE_RE.search(msg.sender_name)
+                    or any(INVOICE_RESCUE_RE.search(a) for a in msg.attachments)
+                )
+                summary_txt = str(item.get("summary") or "")
+                is_settled_or_dup = bool(
+                    _INVOICE_PAID_OR_DUP_RE.search(msg.subject)
+                    or _INVOICE_PAID_OR_DUP_RE.search(summary_txt)
+                )
+                if is_inv and not is_settled_or_dup:
+                    item["sender"] = _authoritative_sender(msg)
+                    item.setdefault("amount", "")
+                    item.setdefault("due_date", "")
+                    if msg.attachments and not item.get("attachments"):
+                        item["attachments"] = msg.attachments
+                    rescued_invoices.append(item)
+                    continue
         enriched_fyi.append(item)
 
+    if rescued_invoices:
+        analysis["invoices"] = list(analysis.get("invoices") or []) + rescued_invoices
     analysis["fyi"] = demoted + enriched_fyi
 
     # Coverage check: log a warning if distinct conversations were silently dropped without skipped_count

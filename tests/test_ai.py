@@ -258,6 +258,43 @@ class TestAISecurityAndReliability(unittest.TestCase):
         self.assertEqual(res["fyi"][0]["summary"], "Second failure")
         self.assertEqual(res["fyi"][1]["summary"], "First failure")
 
+    def test_fyi_invoice_rescue_promotes_unpaid_invoices_only(self) -> None:
+        m_hetzner_fwd = _make_email(
+            1, subject="Hetzner Online GmbH - Invoice 080001386368", sender_name="Noreply Billing - Hetzner", replied=False
+        )
+        m_hetzner_fwd.forwarded = True
+        m_ukr_dup = _make_email(2, subject="Інформація щодо розрахунків", sender_name="Доставка рахунків Укртелеком")
+        m_ukr_unpaid = _make_email(3, subject="Інформація щодо розрахунків", sender_name="Доставка рахунків Укртелеком")
+        m_hosting = _make_email(4, subject="Домени, які обслуговуються нема на NS серверах", sender_name="Хостінг Україна")
+        m_tvin = _make_email(5, subject='Рахунок+Акт для "Біохімінвест ТОВ"', sender_name="docs@tvin.com.ua")
+        m_paid = _make_email(6, subject="Рахунок #99", sender_name="Vendor")
+
+        analysis = {
+            "urgent": [],
+            "invoices": [],
+            "important": [],
+            "fyi": [
+                {"email_index": 1, "summary": "Рахунок за оренду сервера, погодження оплати вже отримано."},
+                {"email_index": 2, "summary": "Дублююче сповіщення про виконавчий рахунок від Укртелекому."},
+                {"email_index": 3, "summary": "Виконавчий рахунок за послуги зв'язку від Укртелекому за листопад."},
+                {"email_index": 4, "summary": "Сповіщення про NS сервери."},
+                {"email_index": 5, "summary": "Надходження рахунку та акта для ТОВ «Біохімінвест»."},
+                {"email_index": 6, "summary": "Рахунок #99 вже оплачено."},
+            ],
+            "skipped_count": 0,
+        }
+        ai._enrich_with_links(
+            analysis, [m_hetzner_fwd, m_ukr_dup, m_ukr_unpaid, m_hosting, m_tvin, m_paid], core._empty_state()
+        )
+
+        inv_subjects = [it["subject"] for it in analysis["invoices"]]
+        fyi_subjects = [it["subject"] for it in analysis["fyi"]]
+        self.assertEqual(inv_subjects, ["Інформація щодо розрахунків", 'Рахунок+Акт для "Біохімінвест ТОВ"'])
+        self.assertIn("Hetzner Online GmbH - Invoice 080001386368", fyi_subjects)
+        self.assertIn("Домени, які обслуговуються нема на NS серверах", fyi_subjects)
+        self.assertIn("Рахунок #99", fyi_subjects)
+        self.assertEqual(len(analysis["fyi"]), 4)
+
     def test_retry_after_header_honored(self) -> None:
         r429 = MagicMock(status_code=429, headers={"Retry-After": "7"}, text="rate limited")
         r429.json = lambda: {"error": {"message": "rate limited"}}

@@ -48,7 +48,9 @@ REPLY_SEP_RE = re.compile(
 )
 INLINE_IMAGE_RE = re.compile(r"^image\d+\.(png|jpg|jpeg|gif)$", re.IGNORECASE)
 INVOICE_RESCUE_RE = re.compile(
-    r"(рахунок|счет|invoice|інвойс|инвойс|оплат|заборгован|задолжен|billing|акт\s+вр|рахунок\+акт)",
+    r"(рахунк|рахунок|розрахунк|счет|счёт|invoice|інвойс|инвойс|оплат|до\s+сплати|"
+    r"заборгован|задолжен|billing|акт\s*(?:вр|виконаних|наданих|\+)|рахунок[\s\-+]*акт|"
+    r"рах\.\s*№?|сч\.\s*№?|фактур|пролонгац)",
     re.IGNORECASE,
 )
 EMAIL_RE = re.compile(r"([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})")
@@ -468,13 +470,13 @@ def fetch_recent_emails(
                     except Exception:
                         pass
 
-                    looks_like_invoice = bool(
-                        INVOICE_RESCUE_RE.search(subject)
-                        or any(INVOICE_RESCUE_RE.search(a) for a in attachments)
-                    )
-
                     sender_name = str(getattr(item, "SenderName", "") or "").strip()
                     sender_email = _get_sender_email(item)
+                    looks_like_invoice = bool(
+                        INVOICE_RESCUE_RE.search(subject)
+                        or INVOICE_RESCUE_RE.search(sender_name)
+                        or any(INVOICE_RESCUE_RE.search(a) for a in attachments)
+                    )
                     sender_check = f"{sender_name} {sender_email}".lower()
                     if not looks_like_invoice and any(pat in sender_check for pat in exclude_lower):
                         stats["skipped_sender"] += 1

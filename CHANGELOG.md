@@ -5,6 +5,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.7.2] — 2026-12-13
+
+### Fixed
+- **Reliable Invoice Classification & Rescue (`src/outlook.py`, `src/ai.py`, `src/core.py`):**
+  - Expanded `INVOICE_RESCUE_RE` to cover Ukrainian/Russian/English billing inflections (`рахунк*`, `розрахунк*`, `рахунок+акт`, `акт виконаних/наданих`, `фактур*`, `до сплати`) across subject, sender name, and attachment names.
+  - Strengthened `JSON_SCHEMA_INSTRUCTIONS` and `DEFAULT_PROMPT` so unpaid/unhandled invoices (including PDF-only bills without an amount in the email body) are never demoted to `fyi`.
+  - Added deterministic invoice rescue in `_enrich_with_links()` to promote unhandled, non-paid, non-duplicate invoice items accidentally placed in `fyi` back into `invoices`, while keeping forwarded/paid/duplicate notices in `fyi`.
+
+---
+
 ## [0.7.1] — 2026-12-13
 
 ### Fixed
