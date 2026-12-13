@@ -38,11 +38,13 @@ from .core import (
     load_config,
     load_state,
     register_url_protocol,
+    release_handle,
     remove_trust_aimail_protocol,
     save_config,
     save_state,
     set_windows_autostart,
     sync_installed_version_meta,
+    try_acquire_mutex,
 )
 from .i18n import LANG_CODE_TO_LABEL, LANGUAGE_CHOICES, normalize_lang_code
 from .ui_i18n import detect_windows_lang, tr
@@ -1356,6 +1358,17 @@ class SettingsWindow:
             anchor="w",
         ).grid(row=2, column=1, sticky="w", padx=(12, 0), pady=(2, 0))
 
+        tk.Label(
+            f,
+            text=self._t("ai_privacy_hint"),
+            font=(UI_FONT, 8),
+            bg=BG_CANVAS,
+            fg=INK_MUTED,
+            wraplength=self._s(620),
+            justify="left",
+            anchor="w",
+        ).pack(fill="x", pady=(10, 0), padx=2)
+
         self._load_provider_fields(self._current_provider)
 
     def _paste_api_key(self) -> None:
@@ -2242,7 +2255,7 @@ class InstallerWindow:
         except Exception:
             self._dpi_scale = 1.0
 
-        w, h = self._s(580), self._s(485)
+        w, h = self._s(580), self._s(515)
         self.root.update_idletasks()
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         x = max(16, (sw - w) // 2)
@@ -2441,6 +2454,14 @@ class InstallerWindow:
             style="Card.TCheckbutton",
         ).pack(anchor="w", pady=(3, 0))
 
+        self.trust_protocol_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            opts_body,
+            text=self._t("inst_chk_trust"),
+            variable=self.trust_protocol_var,
+            style="Card.TCheckbutton",
+        ).pack(anchor="w", pady=(3, 0))
+
         # Card 3: Progress card (hidden until Install clicked)
         self.prog_card, prog_body = _make_card(body, title=self._t("inst_card_prog"), pad=(14, 11))
         prog_top = tk.Frame(prog_body, bg=BG_CARD)
@@ -2499,6 +2520,7 @@ class InstallerWindow:
         self._update_progress(5, self._t("inst_prep"))
 
         enable_autostart = bool(self.autostart_var.get())
+        include_trust = bool(self.trust_protocol_var.get())
 
         def on_progress(pct: int, msg: str) -> None:
             self.root.after(0, lambda p=pct, m=msg: self._update_progress(p, m))
@@ -2509,6 +2531,7 @@ class InstallerWindow:
                     enable_autostart=enable_autostart,
                     quiet=True,
                     progress_cb=on_progress,
+                    include_trust=include_trust,
                 )
                 self.root.after(0, lambda d=inst_dir: self._on_finished(d, None))
             except Exception as exc:
@@ -2892,8 +2915,8 @@ class TrayMonitor:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AIMailChecker.App")
         except Exception:
             pass
-        handle = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\AIMailCheckerTrayMutex")
-        if ctypes.windll.kernel32.GetLastError() == 183:
+        handle = try_acquire_mutex("Local\\AIMailCheckerTrayMutex")
+        if handle is None:
             return
         self._stop_win_event = ctypes.windll.kernel32.CreateEventW(None, True, False, STOP_EVENT_NAME)
         try:
@@ -2930,7 +2953,6 @@ class TrayMonitor:
         finally:
             self._stop_event.set()
             if self._stop_win_event:
-                ctypes.windll.kernel32.CloseHandle(self._stop_win_event)
+                release_handle(self._stop_win_event)
                 self._stop_win_event = 0
-            if handle:
-                ctypes.windll.kernel32.CloseHandle(handle)
+            release_handle(handle)

@@ -1,4 +1,6 @@
-# AIMC — AI Mail Checker `v0.6.9`
+# AIMC — AI Mail Checker
+
+![Release](https://img.shields.io/github/v/release/sanchshevchuk/AIMC?style=flat-square&color=0F2942)
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Server%20RDS-0F2942?style=flat-square)
 ![Outlook](https://img.shields.io/badge/Outlook-Classic%202010--365-0284C7?style=flat-square)
@@ -41,7 +43,7 @@ A lightweight local AI assistant for **Classic Outlook on Windows** that automat
 
 - **Built-in Self-Updater (GitHub Releases):**
   - Automatically checks [GitHub Releases](https://github.com/sanchshevchuk/AIMC/releases) once every 24 hours (or on demand from the tray / sidebar).
-  - Downloads and verifies `AIMailChecker.exe` (PE header + SHA-256 checksum), swaps only the executable, and restarts automatically — **never overwriting `config.json`, `state.json`, or logs**.
+  - Enforces HTTPS GitHub host whitelisting, fail-closed **SHA-256 checksum** + exact size verification, and rollback-safe `.exe` swapping (`dst → dst.old → src → dst`) — **never overwriting `config.json`, `state.json`, or logs**.
 
 ---
 
@@ -106,6 +108,7 @@ main.py --install [--quiet]                    # Per-user install (no admin righ
 main.py --uninstall [--quiet]                  # Per-user uninstall
 main.py --list-stores                          # List connected Outlook mailboxes
 main.py --test-ai                              # Test AI provider connectivity
+main.py --open "aimail://open/<token>"         # Open a local Outlook email by 12-hex token
 main.py --register-protocol                    # Re-register aimail:// protocol handler
 main.py --verbose                              # Enable verbose debug logging
 ```
@@ -114,9 +117,12 @@ main.py --verbose                              # Enable verbose debug logging
 
 ## Configuration & Privacy
 
-- Configuration template: [config.example.json](config.example.json). Your local `config.json` (API keys), `state.json`, and `logs/` are excluded via `.gitignore`.
+- Configuration template: [config.example.json](config.example.json). Your local `config.json`, `state.json`, and `logs/` are excluded via `.gitignore`.
+- **Windows DPAPI Secret Protection:** Cloud API keys stored in `config.json` are automatically encrypted with Windows DPAPI (`dpapi:...`, current Windows user only) and written atomically via temp file + `os.replace`.
+- **Zero Key Leakage in Logs:** Gemini API keys are sent strictly in the `x-goog-api-key` HTTP header (never in query URLs), and any error/log output is scrubbed of keys and tokens.
+- **Automatic Sensitive Data Redaction:** Before sending excerpts to cloud AI providers, AIMC automatically redacts Luhn-verified payment card numbers, IBANs, explicit passwords/PINs, and OTP verification codes.
 - AIMC **never stores mail passwords** and **never sends outbound emails** — digests are saved locally as `IPM.Post` items inside your Outlook `AI Digest` folder.
-- Only cleaned excerpts of selected incoming emails (up to 1,400 characters each) are sent to your chosen AI provider. For 100% local processing, select **OpenAI-compatible / Local Ollama** (`http://localhost:11434/v1`).
+- Only cleaned excerpts of selected incoming emails (up to 1,400 characters each) are sent to your chosen AI provider. Note that free-tier cloud APIs may use data according to provider terms; for 100% local offline processing, select **OpenAI-compatible / Local Ollama** (`http://localhost:11434/v1`).
 
 ---
 
@@ -132,18 +138,21 @@ AIMC/
 │   ├── outlook.py               # Classic Outlook COM/MAPI client & HTML digest builder
 │   ├── ai.py                    # Multi-provider AI client & chunked check orchestrator
 │   ├── i18n.py                  # 10-language digest localization & pluralization
-│   ├── updater.py               # GitHub Releases self-updater with SHA-256 verification
+│   ├── ui_i18n.py               # 10-language desktop UI localization
+│   ├── updater.py               # Fail-closed GitHub Releases self-updater with rollback
 │   └── ui.py                    # Windows 11 Fluent GUI, installer wizard & tray monitor
+├── tests/                       # Automated unit test suite (pytest / unittest)
 ├── assets/                      # App icons, uninstaller icon, and 5 tray state icons
 ├── .github/workflows/
+│   ├── ci.yml                   # Automated ruff lint & pytest CI workflow
 │   └── release.yml              # Automated Windows .exe build & GitHub Release workflow
 ├── config.example.json          # Sample configuration template
-├── requirements.txt             # Python dependencies
+├── requirements.txt             # Pinned Python dependencies
 ├── trust_aimail_protocol.reg    # Office Trusted Protocols registry file (Office 2010–365)
 ├── install.bat / uninstall.bat  # Per-user install & uninstall scripts
 ├── build_exe.bat                # Local PyInstaller .exe build script
 ├── start_tray.bat / open_settings.bat / check_now.bat
-├── PROJECT_LOG.md               # Release changelog
+├── CHANGELOG.md                 # Release changelog (Keep a Changelog)
 └── LICENSE                      # MIT License
 ```
 
@@ -152,5 +161,5 @@ AIMC/
 ## Author & License
 
 **Oleksandr Shevchuk**  
-Release notes: [PROJECT_LOG.md](PROJECT_LOG.md)  
+Release notes: [CHANGELOG.md](CHANGELOG.md)  
 Licensed under the [MIT License](LICENSE).

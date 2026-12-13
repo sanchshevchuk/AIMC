@@ -1,13 +1,17 @@
+import base64
 import copy
 import ctypes
+from ctypes import wintypes
 import datetime
 import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import winreg
 from pathlib import Path
@@ -44,8 +48,7 @@ DEFAULT_PROMPT = (
     "(use 'email_index' of the newest message in the thread).\n"
     "7. Pay close attention to 'To' vs 'CC' and reply status: if the mailbox owner is only in 'CC', "
     "do not assign another person's task to them (treat as FYI/monitoring). If a message already has status "
-    "'Replied' or 'Forwarded', do NOT place it in 'urgent', 'invoices', or 'important' (move to 'fyi' or skip), "
-    "unless the sent reply explicitly mentions an unfulfilled promise. "
+    "'Replied' or 'Forwarded', do NOT place it in 'urgent', 'invoices', or 'important' — move it to 'fyi' or skip it. "
     "For every item keep the exact 'email_index', mailbox name, and a concise single-paragraph recap "
     "(1-2 sentences covering essence, deadline, and needed action)."
 )
@@ -111,7 +114,213 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 
 
 # ---------------------------------------------------------------------------
-# Paths, Config & State
+# Typed Win32 Kernel32, Windows DPAPI Secret Protection & Privacy Redaction
+# ---------------------------------------------------------------------------
+
+_DPAPI_PREFIX = "dpapi:"
+_CRYPTPROTECT_UI_FORBIDDEN = 0x1
+
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_byte))]
+
+
+def _get_kernel32() -> Any:
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.OpenEventW.restype = wintypes.HANDLE
+    k32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateEventW.restype = wintypes.HANDLE
+    k32.SetEvent.argtypes = [wintypes.HANDLE]
+    k32.SetEvent.restype = wintypes.BOOL
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.WaitForSingleObject.restype = wintypes.DWORD
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.LocalFree.argtypes = [wintypes.HLOCAL]
+    k32.LocalFree.restype = wintypes.HLOCAL
+    return k32
+
+
+def try_acquire_mutex(name: str) -> Optional[int]:
+    """Acquire a named Win32 mutex; returns handle on success or None if already held."""
+    k32 = _get_kernel32()
+    ctypes.set_last_error(0)
+    handle = k32.CreateMutexW(None, False, name)
+    err = ctypes.get_last_error()
+    if not handle:
+        return None
+    if err == 183:  # ERROR_ALREADY_EXISTS
+        k32.CloseHandle(handle)
+        return None
+    return int(handle)
+
+
+def release_handle(handle: Optional[int]) -> None:
+    if handle:
+        try:
+            _get_kernel32().CloseHandle(handle)
+        except Exception:
+            pass
+
+
+def dpapi_encrypt(plaintext: str) -> str:
+    """Encrypt a secret string for the current Windows user via DPAPI (zero external deps)."""
+    if not plaintext or plaintext.startswith(_DPAPI_PREFIX):
+        return plaintext
+    raw = plaintext.encode("utf-8")
+    buf = (ctypes.c_byte * len(raw)).from_buffer_copy(raw)
+    blob_in = _DATA_BLOB(len(raw), buf)
+    blob_out = _DATA_BLOB()
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    crypt32.CryptProtectData.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        wintypes.LPCWSTR,
+        ctypes.POINTER(_DATA_BLOB),
+        wintypes.LPVOID,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    crypt32.CryptProtectData.restype = wintypes.BOOL
+    if not crypt32.CryptProtectData(
+        ctypes.byref(blob_in),
+        "AIMailChecker",
+        None,
+        None,
+        None,
+        _CRYPTPROTECT_UI_FORBIDDEN,
+        ctypes.byref(blob_out),
+    ):
+        raise OSError(f"CryptProtectData failed (winerr={ctypes.get_last_error()})")
+    try:
+        encrypted = ctypes.string_at(blob_out.pbData, blob_out.cbData)
+    finally:
+        _get_kernel32().LocalFree(blob_out.pbData)
+    return _DPAPI_PREFIX + base64.b64encode(encrypted).decode("ascii")
+
+
+def dpapi_decrypt(value: str) -> str:
+    """Decrypt a 'dpapi:...' secret for the current Windows user; returns plaintext values unchanged."""
+    if not value or not value.startswith(_DPAPI_PREFIX):
+        return value
+    raw = base64.b64decode(value[len(_DPAPI_PREFIX) :])
+    buf = (ctypes.c_byte * len(raw)).from_buffer_copy(raw)
+    blob_in = _DATA_BLOB(len(raw), buf)
+    blob_out = _DATA_BLOB()
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    crypt32.CryptUnprotectData.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.POINTER(wintypes.LPWSTR),
+        ctypes.POINTER(_DATA_BLOB),
+        wintypes.LPVOID,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    crypt32.CryptUnprotectData.restype = wintypes.BOOL
+    if not crypt32.CryptUnprotectData(
+        ctypes.byref(blob_in),
+        None,
+        None,
+        None,
+        None,
+        _CRYPTPROTECT_UI_FORBIDDEN,
+        ctypes.byref(blob_out),
+    ):
+        raise OSError(f"CryptUnprotectData failed (winerr={ctypes.get_last_error()})")
+    try:
+        decrypted = ctypes.string_at(blob_out.pbData, blob_out.cbData)
+    finally:
+        _get_kernel32().LocalFree(blob_out.pbData)
+    return decrypted.decode("utf-8")
+
+
+def _encrypt_config_secrets(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    out = copy.deepcopy(cfg)
+    providers = out.get("providers")
+    if isinstance(providers, dict):
+        for pkey, pcfg in providers.items():
+            if not isinstance(pcfg, dict):
+                continue
+            raw_key = str(pcfg.get("api_key") or "").strip()
+            if not raw_key or raw_key.startswith(_DPAPI_PREFIX):
+                continue
+            if pkey == "openai_compatible" and raw_key.lower() == "ollama":
+                continue
+            try:
+                pcfg["api_key"] = dpapi_encrypt(raw_key)
+            except Exception as exc:
+                logger.warning("DPAPI encrypt skipped for provider '%s': %s", pkey, exc)
+    return out
+
+
+def _decrypt_config_secrets(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    providers = cfg.get("providers")
+    if isinstance(providers, dict):
+        for pkey, pcfg in providers.items():
+            if not isinstance(pcfg, dict):
+                continue
+            val = str(pcfg.get("api_key") or "")
+            if val.startswith(_DPAPI_PREFIX):
+                try:
+                    pcfg["api_key"] = dpapi_decrypt(val)
+                except Exception as exc:
+                    logger.error("DPAPI decrypt failed for provider '%s': %s", pkey, exc)
+                    pcfg["api_key"] = ""
+    return cfg
+
+
+_CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
+_IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,4})?\b")
+_SECRET_ASSIGN_RE = re.compile(
+    r"(\b(?:password|passwd|pwd|пароль|pin[\s-]*code|пін[\s-]*код|secret[\s-]*key|api[\s_-]*key|access[\s_-]*token)\s*[:=]\s*)(\S+)",
+    re.IGNORECASE,
+)
+_OTP_RE = re.compile(
+    r"(\b(?:otp|verification\s+code|security\s+code|one-time\s+(?:code|password|passcode)|код\s+підтвердження|код\s+доступу|одноразовий\s+код)\s*[:\-–]?\s*)(\d{4,8}\b)",
+    re.IGNORECASE,
+)
+
+
+def _luhn_valid(digits: str) -> bool:
+    if not (13 <= len(digits) <= 19) or not digits.isdigit():
+        return False
+    total = 0
+    rev = digits[::-1]
+    for idx, ch in enumerate(rev):
+        n = int(ch)
+        if idx % 2 == 1:
+            n *= 2
+            if n > 9:
+                n -= 9
+        total += n
+    return total % 10 == 0
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Redact payment cards (Luhn-checked), IBANs, explicit passwords/keys, and OTP codes before cloud AI."""
+    if not text:
+        return text
+
+    def _mask_card(m: re.Match) -> str:
+        raw = m.group(0)
+        digits = re.sub(r"[ -]", "", raw)
+        if _luhn_valid(digits):
+            return "[REDACTED-CARD]"
+        return raw
+
+    out = _CARD_CANDIDATE_RE.sub(_mask_card, text)
+    out = _IBAN_RE.sub("[REDACTED-IBAN]", out)
+    out = _SECRET_ASSIGN_RE.sub(r"\1[REDACTED]", out)
+    out = _OTP_RE.sub(r"\1[REDACTED-OTP]", out)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Paths, Atomic Config & State
 # ---------------------------------------------------------------------------
 
 def get_app_dir() -> Path:
@@ -153,20 +362,53 @@ def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any
     return result
 
 
+def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass
+        raise
+
+
+def _backup_corrupt_file(path: Path, exc: Exception) -> None:
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup = path.with_name(f"{path.name}.corrupt.{stamp}")
+    try:
+        shutil.copy2(path, backup)
+        logger.error("Corrupt JSON in %s (%s) — backed up to %s", path.name, exc, backup.name)
+    except Exception as bk_exc:
+        logger.error("Corrupt JSON in %s (%s); backup failed: %s", path.name, exc, bk_exc)
+
+
 def load_config() -> Dict[str, Any]:
     cfg_path = get_config_path()
     if not cfg_path.exists():
         return copy.deepcopy(DEFAULT_CONFIG)
     try:
         with open(cfg_path, "r", encoding="utf-8") as f:
-            return _deep_merge(DEFAULT_CONFIG, json.load(f))
-    except Exception:
+            loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            raise ValueError("config root is not a JSON object")
+        merged = _deep_merge(DEFAULT_CONFIG, loaded)
+        return _decrypt_config_secrets(merged)
+    except Exception as exc:
+        _backup_corrupt_file(cfg_path, exc)
         return copy.deepcopy(DEFAULT_CONFIG)
 
 
 def save_config(cfg: Dict[str, Any]) -> None:
-    with open(get_config_path(), "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    disk_cfg = _encrypt_config_secrets(cfg)
+    _atomic_write_json(get_config_path(), disk_cfg)
 
 
 def _empty_state() -> Dict[str, Any]:
@@ -190,10 +432,13 @@ def load_state() -> Dict[str, Any]:
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("state root is not a JSON object")
         for k, v in _empty_state().items():
             data.setdefault(k, v)
         return data
-    except Exception:
+    except Exception as exc:
+        _backup_corrupt_file(path, exc)
         return _empty_state()
 
 
@@ -214,8 +459,7 @@ def save_state(state: Dict[str, Any]) -> None:
         state["history"] = [h for h in history if isinstance(h, dict)][:HISTORY_MAX_ITEMS]
     else:
         state["history"] = []
-    with open(get_state_path(), "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
+    _atomic_write_json(get_state_path(), state)
 
 
 def append_run_history(
@@ -456,13 +700,32 @@ def clean_subprocess_env() -> Dict[str, str]:
     return env
 
 
+def is_url_protocol_registered() -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\aimail\shell\open\command", 0, winreg.KEY_READ):
+            return True
+    except OSError:
+        return False
+
+
+def cleanup_stale_update_backups() -> None:
+    """Remove leftover AIMailChecker.exe.old rollback backups after a clean boot."""
+    try:
+        old_exe = get_app_dir() / "AIMailChecker.exe.old"
+        if old_exe.exists():
+            old_exe.unlink()
+    except Exception:
+        pass
+
+
 def signal_running_tray_to_stop(wait_sec: float = 2.0) -> None:
-    handle = ctypes.windll.kernel32.OpenEventW(0x0002, False, STOP_EVENT_NAME)
+    k32 = _get_kernel32()
+    handle = k32.OpenEventW(0x0002, False, STOP_EVENT_NAME)
     if handle:
         try:
-            ctypes.windll.kernel32.SetEvent(handle)
+            k32.SetEvent(handle)
         finally:
-            ctypes.windll.kernel32.CloseHandle(handle)
+            k32.CloseHandle(handle)
         time.sleep(wait_sec)
 
 
@@ -535,6 +798,7 @@ def install_per_user(
     enable_autostart: bool = True,
     quiet: bool = False,
     progress_cb: Optional[Callable[[int, str], None]] = None,
+    include_trust: bool = True,
 ) -> Path:
     def _report(pct: int, msg: str) -> None:
         if progress_cb is not None:
@@ -573,8 +837,8 @@ def install_per_user(
     app_ico_str = str(app_ico) if app_ico.exists() else exe
     uninst_ico_str = str(uninst_ico) if uninst_ico.exists() else app_ico_str
 
-    _report(55, "Реєстрація протоколу aimail:// та Office Trusted Protocols...")
-    _register_protocol_cmd(_join_cmd(exe, base_args, '--open "%1"'), include_trust=True)
+    _report(55, "Реєстрація протоколу aimail://...")
+    _register_protocol_cmd(_join_cmd(exe, base_args, '--open "%1"'), include_trust=include_trust)
 
     _report(72, "Створення ярликів «Пуск» і запису в «Програмах та засобах»...")
     uninstall_cmd = _join_cmd(exe, base_args, "--uninstall")
@@ -660,8 +924,7 @@ def install_per_user(
             logger.debug("Skipping auto target_store detection during install: %s", exc)
 
     try:
-        with open(cfg_file, "w", encoding="utf-8") as f:
-            json.dump(existing_cfg, f, ensure_ascii=False, indent=2)
+        _atomic_write_json(cfg_file, _encrypt_config_secrets(existing_cfg))
     except Exception as exc:
         logger.warning("Failed to write config.json during install: %s", exc)
 
@@ -678,7 +941,7 @@ def install_per_user(
     return install_dir
 
 
-def uninstall_per_user(quiet: bool = False) -> bool:
+def uninstall_per_user(quiet: bool = False, keep_config: Optional[bool] = None) -> bool:
     if not quiet:
         ans = ctypes.windll.user32.MessageBoxW(
             None,
@@ -690,6 +953,16 @@ def uninstall_per_user(quiet: bool = False) -> bool:
         )
         if ans != 6:
             return False
+        if keep_config is None and (get_per_user_install_dir() / "config.json").exists():
+            keep_ans = ctypes.windll.user32.MessageBoxW(
+                None,
+                "Зберегти налаштування та API-ключі (config.json) на випадок повторного встановлення?\n\n"
+                "Натисніть «Так», щоб залишити config.json, або «Ні», щоб видалити всі файли програми.",
+                f"Видалення {APP_NAME}",
+                0x04 | 0x20,
+            )
+            keep_config = (keep_ans == 6)
+    keep_cfg = bool(keep_config)
 
     signal_running_tray_to_stop(wait_sec=2.0)
 
@@ -714,18 +987,34 @@ def uninstall_per_user(quiet: bool = False) -> bool:
 
     per_user_dir = get_per_user_install_dir()
     if per_user_dir.exists():
-        import tempfile
-
         vbs_path = Path(tempfile.gettempdir()) / f"aimc_cleanup_{os.getpid()}.vbs"
         escaped_dir = str(per_user_dir).replace('"', '""')
+        if keep_cfg:
+            delete_body = (
+                "  For Each f In fso.GetFolder(target).Files\r\n"
+                '    If LCase(f.Name) <> "config.json" Then fso.DeleteFile f.Path, True\r\n'
+                "  Next\r\n"
+                "  For Each sf In fso.GetFolder(target).SubFolders\r\n"
+                "    fso.DeleteFolder sf.Path, True\r\n"
+                "  Next\r\n"
+                '  If Not fso.FileExists(target & "\\AIMailChecker.exe") Then Exit For\r\n'
+            )
+        else:
+            delete_body = (
+                "  If fso.FolderExists(target) Then fso.DeleteFolder target, True\r\n"
+                "  If Not fso.FolderExists(target) Then Exit For\r\n"
+            )
         vbs_code = (
             'Set fso = CreateObject("Scripting.FileSystemObject")\r\n'
             "WScript.Sleep 2500\r\n"
             f'target = "{escaped_dir}"\r\n'
             "For i = 1 To 15\r\n"
             "  On Error Resume Next\r\n"
-            "  If fso.FolderExists(target) Then fso.DeleteFolder target, True\r\n"
-            "  If Not fso.FolderExists(target) Then Exit For\r\n"
+            "  If fso.FolderExists(target) Then\r\n"
+            f"{delete_body}"
+            "  Else\r\n"
+            "    Exit For\r\n"
+            "  End If\r\n"
             "  On Error GoTo 0\r\n"
             "  WScript.Sleep 500\r\n"
             "Next\r\n"

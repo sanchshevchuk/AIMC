@@ -109,6 +109,7 @@ class EmailMessage:
     body_snippet: str = ""
     reply_time_str: str = ""
     reply_snippet: str = ""
+    conversation_id: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -517,6 +518,7 @@ def fetch_recent_emails(
                             body_snippet=_clean_body(str(getattr(item, "Body", "") or "")),
                             reply_time_str=reply_time_str,
                             reply_snippet=reply_snippet,
+                            conversation_id=conv_id,
                         )
                     )
                     store_collected += 1

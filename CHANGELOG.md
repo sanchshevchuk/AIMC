@@ -1,0 +1,104 @@
+# Changelog
+
+All notable changes to **AIMC (AI Mail Checker)** are documented in this file.
+Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+---
+
+## [0.7.0] — 2026-12-13
+
+Major security, reliability, and privacy hardening release.
+
+### Security
+- **Eliminated Gemini API Key Leakage (`src/ai.py`):** Moved all Gemini REST requests from `?key=` query parameters to the `x-goog-api-key` header and added `_sanitize_secrets()` scrubbing across logs, UI error dialogs, and `state.json` history.
+- **Windows DPAPI Secret Encryption (`src/core.py`):** Cloud provider API keys in `config.json` are now automatically encrypted per Windows user via Win32 `CryptProtectData` (`dpapi:...`) with seamless legacy plaintext migration.
+- **Fail-Closed Self-Updater (`src/updater.py`):** Enforced mandatory SHA-256 checksum verification, exact asset byte-size verification, 150 MB upper cap, and strict HTTPS GitHub host whitelisting (`github.com`, `*.githubusercontent.com`).
+- **Strict `aimail://` Token Validation (`main.py`):** Enforced `aimail` scheme and `^[0-9a-f]{12}$` regex validation before looking up local Outlook links.
+- **Prompt Injection Defense & Sensitive Data Redaction (`src/ai.py`, `src/core.py`):** Wrapped email inputs in sanitized `<email>` boundaries with explicit untrusted-data instructions, enforced authoritative Outlook `sender`/`subject` in digests, and redacted Luhn-checked card numbers, IBANs, explicit passwords/PINs, and OTP codes before cloud AI calls.
+
+### Fixed & Improved
+- **Rollback-Safe `.exe` Swap (`src/updater.py`, `src/core.py`):** Updater now moves `AIMailChecker.exe → .old` before moving `.new → .exe`, rolling back automatically on error and cleaning up stale `.old` files on next startup.
+- **Atomic Config & State Storage (`src/core.py`):** Writes `config.json` and `state.json` via `.tmp` + `fsync` + `os.replace`, backing up any corrupt JSON to `*.corrupt.<timestamp>` instead of silently wiping settings.
+- **Accurate Cross-Chunk Deduplication (`src/outlook.py`, `src/ai.py`):** Stores `ConversationID` on `EmailMessage` and deduplicates >20-email chunks by `ConversationID` (or `(subject, sender)`), preventing silent loss of distinct invoices sharing a subject.
+- **Per-Mailbox Partial Failure State Preservation (`src/ai.py`):** Persists `state.json` (links and `seen_ids`) immediately after each delivered mailbox and retains in-memory state in `except`.
+- **Resilient AI Client (`src/ai.py`):** Guarded `_match_email` against empty/short subjects, hardened `_extract_json` + added 1 JSON retry, bumped Claude `max_tokens` to 8192, honored `Retry-After` on HTTP 429, omitted `temperature` for OpenAI reasoning models (`o1`/`o3`/`o4`/`gpt-5`), validated OpenAI hosts via `urlparse`, increased local Ollama timeout to 120s (10-email batches), and switched Win32 mutex checks to `WinDLL(..., use_last_error=True)`.
+- **SemVer Pre-Release & Rate Limit Handling (`src/updater.py`):** Fixed `is_newer_version` so pre-releases (`1.0.0-rc1`) sort before final `1.0.0`, and added clear HTTP 403 GitHub rate-limit handling.
+- **Installer, Uninstaller & CLI Polish (`main.py`, `src/ui.py`, `src/core.py`, `src/ui_i18n.py`):** Added opt-in Trusted Protocols checkbox in Installer Wizard, optional `config.json` preservation prompt during interactive uninstall, subtle privacy notice on the AI Provider tab, `sys.stdout is not None` guard for `pythonw`, localized link errors, and strict CLI flag validation (`--all`/`--offline-preview` require `--check-now`).
+- **Automated Tests & CI (`tests/`, `.github/workflows/ci.yml`):** Added comprehensive unit tests and GitHub Actions CI (`ruff` + `pytest`), pinned dependency ranges in `requirements.txt`, and migrated changelog to `CHANGELOG.md`.
+
+---
+
+## [0.6.9] — 2026-12-13
+
+### Changed
+- **Dynamic Gemini Model Fallback (`src/ai.py`):** Removed hardcoded model version lists; extracts replacement models automatically from Google HTTP 404 notices and falls back across rolling aliases (`gemini-flash-lite-latest`, `gemini-flash-latest`).
+- **Uniform Navigation Rail Labels (`src/ui_i18n.py`):** Standardized all 5 sidebar items across all 10 languages to clean single-word labels.
+
+---
+
+## [0.6.8] — 2026-12-13
+
+### Changed
+- Merged **Test AI Connection** and **Refresh list** into one **Test connection & load models** button across all 10 UI languages and widened the Model dropdown (`src/ui.py`, `src/ui_i18n.py`).
+
+---
+
+## [0.6.7] — 2026-12-13
+
+### Added & Fixed
+- Full 10-language live desktop UI localization (`src/ui_i18n.py`, `src/ui.py`) for `SettingsWindow`, `InstallerWindow`, right-click menus, and dynamic `TrayMonitor` menus.
+- Reordered AI Provider tab (`Provider + Get API` → `API Key + Test` → `Model`) and hid `Base URL` for cloud providers.
+- Fixed `remove_trust_aimail_protocol()` on Windows policy-restricted registry keys via UAC `.reg` fallback and wrapped card subtitles (`src/core.py`, `src/ui.py`).
+
+---
+
+## [0.6.6] — 2026-12-13
+
+### Fixed
+- Stripped PyInstaller 6 `_PYI_*` bootloader variables in `clean_subprocess_env()` and `.vbs` update helper to prevent `Failed to load Python DLL ...\_MEI...\python312.dll` after restart (`src/core.py`, `src/updater.py`).
+
+---
+
+## [0.6.5] — 2026-12-13
+
+### Fixed
+- Bundled `win32timezone` explicitly for frozen `.exe` Outlook COM datetime reading (`src/outlook.py`, `.github/workflows/release.yml`, `build_exe.bat`).
+- Fixed layout-independent `Ctrl+C/V/X/A` in Tkinter + added right-click clipboard menu and Paste button (`src/ui.py`).
+- Improved empty-window status messages (`src/ai.py`).
+
+---
+
+## [0.6.4] — 2026-12-13
+
+### Fixed
+- Replaced `cmd.exe` helpers with native `wscript.exe` (UTF-16 `.vbs`) for zero console/Terminal flash and clean `%TEMP%\_MEI*` release (`src/updater.py`, `src/core.py`, `src/ui.py`).
+
+---
+
+## [0.6.3] — 2026-12-13
+
+### Added & Fixed
+- Auto-selected default Classic Outlook mailbox as `target_store` during install and first Settings load (`src/core.py`, `src/ui.py`).
+
+---
+
+## [0.6.2] — 2026-12-13
+
+### Added
+- Direct **Get API** button next to the AI Provider selector opening the official API key portal (`src/ui.py`).
+
+---
+
+## [0.6.1] — 2026-12-13
+
+### Added
+- Guided Windows 11 Fluent Installer Wizard (`InstallerWindow`) with live progress bar and Windows Installed Apps metadata (`InstallDate`, `QuietUninstallString`).
+- 10-language localized HTML digest (`src/i18n.py`, `src/outlook.py`), English default prompt, and clickable author GitHub link.
+
+---
+
+## [0.6.0] — 2026-12-13
+
+### Added
+- Built-in GitHub Releases self-updater (`src/updater.py`) + automated `.github/workflows/release.yml` Windows build pipeline.
+- Windows 11 Fluent Desktop UI, 5 live tray indicators, Outlook-start toast notifications, and compact Classic Outlook HTML digest.

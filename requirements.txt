@@ -1,4 +1,4 @@
-pywin32>=308
-pystray>=0.19.5
-pillow>=10.0.0
-requests>=2.31.0
+pywin32>=308,<320
+pystray>=0.19.5,<1.0.0
+pillow>=10.4.0,<14.0.0
+requests>=2.32.3,<3.0.0

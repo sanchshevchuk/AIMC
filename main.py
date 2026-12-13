@@ -1,6 +1,7 @@
 import argparse
 import ctypes
 import logging
+import re
 import sys
 from logging.handlers import RotatingFileHandler
 from urllib.parse import urlparse
@@ -8,6 +9,7 @@ from urllib.parse import urlparse
 from src import APP_NAME, __version__
 from src.ai import run_check, test_connection
 from src.core import (
+    cleanup_stale_update_backups,
     get_log_dir,
     get_per_user_install_dir,
     install_per_user,
@@ -18,6 +20,9 @@ from src.core import (
     uninstall_per_user,
 )
 from src.outlook import list_stores, open_email_in_outlook
+from src.ui_i18n import tr
+
+_OPEN_TOKEN_RE = re.compile(r"^[0-9a-f]{12}$")
 
 
 def setup_logging(verbose: bool = False) -> None:
@@ -30,7 +35,7 @@ def setup_logging(verbose: bool = False) -> None:
     handlers = [
         RotatingFileHandler(log_file, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8")
     ]
-    if verbose or not getattr(sys, "frozen", False):
+    if (verbose or not getattr(sys, "frozen", False)) and sys.stdout is not None:
         handlers.append(logging.StreamHandler(sys.stdout))
 
     logging.basicConfig(
@@ -47,14 +52,23 @@ def _show_error_box(message: str) -> None:
         print(message, file=sys.stderr)
 
 
+def _current_lang() -> str:
+    try:
+        return str(load_config().get("prompt", {}).get("language") or "uk")
+    except Exception:
+        return "uk"
+
+
 def _handle_open_url(raw_url: str) -> int:
-    token = urlparse(raw_url.strip()).path.strip("/").split("/")[-1]
-    if not token:
-        _show_error_box(f"Некоректне посилання: {raw_url}")
+    lang = _current_lang()
+    parsed = urlparse((raw_url or "").strip())
+    token = parsed.path.strip("/").split("/")[-1].lower()
+    if parsed.scheme.lower() != "aimail" or not _OPEN_TOKEN_RE.fullmatch(token):
+        _show_error_box(tr(lang, "err_bad_link", url=raw_url))
         return 1
     resolved = resolve_email_link(token)
     if not resolved:
-        _show_error_box("Посилання на лист застаріло або не знайдено.")
+        _show_error_box(tr(lang, "err_link_expired"))
         return 1
     entry_id, store_id = resolved
     try:
@@ -62,7 +76,7 @@ def _handle_open_url(raw_url: str) -> int:
         return 0
     except Exception as exc:
         logging.exception("Failed to open email via aimail:// link")
-        _show_error_box(f"Не вдалося відкрити лист в Outlook:\n{exc}")
+        _show_error_box(tr(lang, "err_open_outlook", err=exc))
         return 1
 
 
@@ -84,15 +98,25 @@ def main() -> int:
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging")
     args = parser.parse_args()
 
+    if (args.all or args.offline_preview) and not args.check_now:
+        parser.error("--all and --offline-preview require --check-now")
+
     setup_logging(verbose=args.verbose)
+    cleanup_stale_update_backups()
 
     if args.open_url:
         return _handle_open_url(args.open_url)
 
     if args.install:
         if args.quiet:
-            install_per_user(enable_autostart=True, quiet=True)
-            return 0
+            try:
+                install_per_user(enable_autostart=True, quiet=True)
+                return 0
+            except Exception as exc:
+                logging.exception("Quiet install failed: %s", exc)
+                if sys.stderr is not None:
+                    print(f"Install failed: {exc}", file=sys.stderr)
+                return 1
         from src.ui import run_installer_wizard
 
         return 0 if run_installer_wizard() else 1
@@ -102,7 +126,7 @@ def main() -> int:
 
     if args.register_protocol:
         register_url_protocol()
-        print("Протокол aimail:// успішно зареєстровано.")
+        print("aimail:// protocol registered.")
         return 0
 
     if args.list_stores:
@@ -119,7 +143,13 @@ def main() -> int:
     if args.check_update:
         from src.updater import check_for_updates
 
-        info = check_for_updates()
+        try:
+            info = check_for_updates()
+        except Exception as exc:
+            logging.warning("Update check failed: %s", exc)
+            if sys.stderr is not None:
+                print(f"Update check failed: {exc}", file=sys.stderr)
+            return 1
         if info.has_update:
             print(f"Update available: v{info.current_version} -> v{info.latest_version} ({info.release_url})")
         else:
