@@ -20,7 +20,7 @@ import webbrowser
 import requests
 
 from . import APP_NAME, EXE_ASSET_NAME, GITHUB_REPO, __version__
-from .core import get_app_dir, signal_running_tray_to_stop
+from .core import clean_subprocess_env, signal_running_tray_to_stop
 
 logger = logging.getLogger(__name__)
 
@@ -211,46 +211,62 @@ def download_and_launch_update(
         raise
 
     # Stop background tray cleanly before swapping the executable
-    signal_running_tray_to_stop(wait_sec=1.0)
+    signal_running_tray_to_stop(wait_sec=0.8)
 
-    # Create a tiny self-deleting Windows helper script to swap .exe and relaunch silently
+    # Use native Windows GUI host (wscript.exe + .vbs): zero console/Terminal flash,
+    # waits 2s for parent PyInstaller bootloader to clean up %TEMP%\_MEI... before swapping.
     # config.json, state.json, and logs/ remain completely untouched!
     pid = os.getpid()
-    helper_path = Path(tempfile.gettempdir()) / f"aimc_update_{pid}.cmd"
-    reopen_line = f'start "" "{current_exe}" --settings\r\n' if reopen_settings else ""
-    script = (
-        "@echo off\r\n"
-        "setlocal\r\n"
-        f'set "SRC={staged_exe}"\r\n'
-        f'set "DST={current_exe}"\r\n'
-        "for /L %%i in (1,1,30) do (\r\n"
-        '  move /Y "%SRC%" "%DST%" >nul 2>&1\r\n'
-        "  if not errorlevel 1 goto :launched\r\n"
-        "  ping 127.0.0.1 -n 2 >nul 2>&1\r\n"
-        ")\r\n"
-        "goto :cleanup\r\n"
-        ":launched\r\n"
-        f'start "" "{current_exe}" --just-updated\r\n'
-        f"{reopen_line}"
-        ":cleanup\r\n"
-        'del /F /Q "%~f0" >nul 2>&1\r\n'
+    helper_path = Path(tempfile.gettempdir()) / f"aimc_update_{pid}.vbs"
+    src_vbs = str(staged_exe).replace('"', '""')
+    dst_vbs = str(current_exe).replace('"', '""')
+    reopen_vbs = (
+        '  WScript.Sleep 600\r\n'
+        '  sh.Run """" & dst & """ --settings", 1, False\r\n'
+        if reopen_settings
+        else ""
     )
-    helper_path.write_text(script, encoding="utf-8")
+    vbs_script = (
+        'Set fso = CreateObject("Scripting.FileSystemObject")\r\n'
+        'Set sh = CreateObject("WScript.Shell")\r\n'
+        f'src = "{src_vbs}"\r\n'
+        f'dst = "{dst_vbs}"\r\n'
+        "WScript.Sleep 2000\r\n"
+        "swapped = False\r\n"
+        "For i = 1 To 40\r\n"
+        "  On Error Resume Next\r\n"
+        "  Err.Clear\r\n"
+        "  If fso.FileExists(dst) Then fso.DeleteFile dst, True\r\n"
+        "  If Err.Number = 0 Then\r\n"
+        "    fso.MoveFile src, dst\r\n"
+        "    If Err.Number = 0 Then\r\n"
+        "      swapped = True\r\n"
+        "      Exit For\r\n"
+        "    End If\r\n"
+        "  End If\r\n"
+        "  On Error GoTo 0\r\n"
+        "  WScript.Sleep 500\r\n"
+        "Next\r\n"
+        "If swapped Then\r\n"
+        '  sh.CurrentDirectory = fso.GetParentFolderName(dst)\r\n'
+        '  sh.Run """" & dst & """ --just-updated", 0, False\r\n'
+        f"{reopen_vbs}"
+        "End If\r\n"
+        "On Error Resume Next\r\n"
+        "fso.DeleteFile WScript.ScriptFullName, True\r\n"
+    )
+    helper_path.write_text(vbs_script, encoding="utf-16")
 
-    si = subprocess.STARTUPINFO()
-    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    si.wShowWindow = 0  # SW_HIDE
     subprocess.Popen(
-        ["cmd.exe", "/c", str(helper_path)],
-        cwd=str(get_app_dir()),
-        startupinfo=si,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ["wscript.exe", "//B", "//Nologo", str(helper_path)],
+        cwd=tempfile.gettempdir(),
+        env=clean_subprocess_env(),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         close_fds=True,
     )
-    logger.info("Staged update v%s -> %s; helper launched.", info.latest_version, current_exe)
+    logger.info("Staged update v%s -> %s; silent wscript helper launched.", info.latest_version, current_exe)
     return (
         True,
         f"{APP_NAME} оновлюється до v{info.latest_version} і зараз перезапуститься.\n"

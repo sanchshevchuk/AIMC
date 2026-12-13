@@ -4,6 +4,17 @@
 
 ---
 
+## v0.6.4 (2026-12-13) — Zero-Flash `wscript` Self-Updater & PyInstaller `_MEI` Fix
+
+### Fixed
+- **Zero Console / Windows Terminal Flash (`src/updater.py`, `src/core.py`):**
+  - Replaced `cmd.exe` swap/uninstall helpers with native Windows GUI host `wscript.exe` (UTF-16 `.vbs` for full Unicode path support), completely eliminating console and Windows Terminal popups.
+- **Eliminated PyInstaller `_MEI` Cleanup Warning (`src/core.py`, `src/updater.py`, `src/ui.py`):**
+  - Added `clean_subprocess_env()` to strip `_MEIPASS2`, `TCL_LIBRARY`, `TK_LIBRARY`, and `_MEI*` from `PATH` across all child spawns.
+  - Removed the blocking `messagebox` after staging an update so the old `.exe` exits immediately and cleanly releases `%TEMP%\_MEI*` before the new version launches.
+
+---
+
 ## v0.6.3 (2026-12-13) — Silent Auto-Update Swap & Auto-Selected Digest Mailbox
 
 ### Fixed & Improved

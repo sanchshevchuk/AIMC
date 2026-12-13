@@ -407,6 +407,22 @@ def sync_installed_version_meta() -> None:
         pass
 
 
+def clean_subprocess_env() -> Dict[str, str]:
+    """Return an environment stripped of PyInstaller _MEI paths so child processes never lock temp dirs."""
+    env = os.environ.copy()
+    meipass = getattr(sys, "_MEIPASS", None)
+    for var in ("_MEIPASS2", "TCL_LIBRARY", "TK_LIBRARY", "PYTHONHOME", "PYTHONPATH"):
+        env.pop(var, None)
+    if meipass and "PATH" in env:
+        mei_norm = os.path.normcase(os.path.normpath(str(meipass)))
+        parts = [
+            p for p in env["PATH"].split(os.pathsep)
+            if p and not os.path.normcase(os.path.normpath(p)).startswith(mei_norm)
+        ]
+        env["PATH"] = os.pathsep.join(parts)
+    return env
+
+
 def signal_running_tray_to_stop(wait_sec: float = 2.0) -> None:
     handle = ctypes.windll.kernel32.OpenEventW(0x0002, False, STOP_EVENT_NAME)
     if handle:
@@ -649,17 +665,37 @@ def uninstall_per_user(quiet: bool = False) -> bool:
 
     per_user_dir = get_per_user_install_dir()
     if per_user_dir.exists():
-        si = subprocess.STARTUPINFO()
-        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        si.wShowWindow = 0
-        subprocess.Popen(
-            ["cmd", "/c", "ping", "127.0.0.1", "-n", "3", ">nul", "&", "rmdir", "/s", "/q", str(per_user_dir)],
-            startupinfo=si,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+        import tempfile
+
+        vbs_path = Path(tempfile.gettempdir()) / f"aimc_cleanup_{os.getpid()}.vbs"
+        escaped_dir = str(per_user_dir).replace('"', '""')
+        vbs_code = (
+            'Set fso = CreateObject("Scripting.FileSystemObject")\r\n'
+            "WScript.Sleep 2500\r\n"
+            f'target = "{escaped_dir}"\r\n'
+            "For i = 1 To 15\r\n"
+            "  On Error Resume Next\r\n"
+            "  If fso.FolderExists(target) Then fso.DeleteFolder target, True\r\n"
+            "  If Not fso.FolderExists(target) Then Exit For\r\n"
+            "  On Error GoTo 0\r\n"
+            "  WScript.Sleep 500\r\n"
+            "Next\r\n"
+            "On Error Resume Next\r\n"
+            "fso.DeleteFile WScript.ScriptFullName, True\r\n"
         )
+        try:
+            vbs_path.write_text(vbs_code, encoding="utf-16")
+            subprocess.Popen(
+                ["wscript.exe", "//B", "//Nologo", str(vbs_path)],
+                cwd=tempfile.gettempdir(),
+                env=clean_subprocess_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+        except Exception:
+            pass
 
     if not quiet:
         ctypes.windll.user32.MessageBoxW(

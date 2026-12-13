@@ -27,6 +27,7 @@ from .core import (
     DEFAULT_PROMPT,
     STOP_EVENT_NAME,
     apply_trust_aimail_protocol,
+    clean_subprocess_env,
     get_app_dir,
     get_asset_path,
     get_log_dir,
@@ -1943,8 +1944,8 @@ class SettingsWindow:
             return
         if will_restart:
             self._set_status("Перезапуск для завершення оновлення...", kind="ok")
-            messagebox.showinfo(APP_NAME, msg)
-            self.root.destroy()
+            # Exit immediately without a blocking messagebox so PyInstaller cleans up %TEMP%\_MEI cleanly
+            self.root.after(150, self.root.destroy)
         else:
             self.btn_install_update.configure(state="normal", text="Оновити зараз")
             self._set_status("Відкрито сторінку релізу.", kind="ok")
@@ -2305,17 +2306,18 @@ class InstallerWindow:
         inst_dir = self.installed_path or self.install_dir
         open_settings = bool(self.open_settings_var.get())
         try:
+            clean_env = clean_subprocess_env()
             if self.is_frozen:
                 target_exe = str(inst_dir / "AIMailChecker.exe")
-                subprocess.Popen([target_exe], cwd=str(inst_dir))
+                subprocess.Popen([target_exe], cwd=str(inst_dir), env=clean_env, close_fds=True)
                 if open_settings:
-                    subprocess.Popen([target_exe, "--settings"], cwd=str(inst_dir))
+                    subprocess.Popen([target_exe, "--settings"], cwd=str(inst_dir), env=clean_env, close_fds=True)
             else:
                 pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
                 exe = pythonw if os.path.exists(pythonw) else sys.executable
-                subprocess.Popen([exe, str(inst_dir / "run_tray.pyw")], cwd=str(inst_dir))
+                subprocess.Popen([exe, str(inst_dir / "run_tray.pyw")], cwd=str(inst_dir), env=clean_env, close_fds=True)
                 if open_settings:
-                    subprocess.Popen([exe, str(inst_dir / "main.py"), "--settings"], cwd=str(inst_dir))
+                    subprocess.Popen([exe, str(inst_dir / "main.py"), "--settings"], cwd=str(inst_dir), env=clean_env, close_fds=True)
         except Exception as exc:
             logger.warning("Post-install launch failed: %s", exc)
         self.root.destroy()
@@ -2479,7 +2481,7 @@ class TrayMonitor:
             pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
             exe = pythonw if os.path.exists(pythonw) else sys.executable
             cmd = [exe, str(get_app_dir() / "main.py"), "--settings"]
-        subprocess.Popen(cmd, cwd=str(get_app_dir()))
+        subprocess.Popen(cmd, cwd=str(get_app_dir()), env=clean_subprocess_env(), close_fds=True)
 
     def _open_logs(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
         os.startfile(str(get_log_dir()))
