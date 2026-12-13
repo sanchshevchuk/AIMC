@@ -106,6 +106,96 @@ class TestCoreStorageAndSecurity(unittest.TestCase):
         self.assertIsNotNone(h3)
         core.release_handle(h3)
 
+    def test_needs_first_run_wizard_logic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st_path = Path(tmp) / "state.json"
+            with patch.object(core, "get_state_path", return_value=st_path):
+                fresh = core.copy.deepcopy(core.DEFAULT_CONFIG)
+                self.assertTrue(core.needs_first_run_wizard(fresh))
+
+                # Completed flag disables wizard even if user skipped AI setup
+                completed = core.copy.deepcopy(core.DEFAULT_CONFIG)
+                completed["setup_completed"] = True
+                self.assertFalse(core.needs_first_run_wizard(completed))
+
+                # Existing upgraded user with cloud API key must NOT be forced into wizard
+                upgraded = core.copy.deepcopy(core.DEFAULT_CONFIG)
+                upgraded["providers"]["gemini"]["api_key"] = "AIzaSyExistingUserKey123456"
+                self.assertFalse(core.needs_first_run_wizard(upgraded))
+
+                # Local Ollama user must NOT be forced into wizard
+                ollama = core.copy.deepcopy(core.DEFAULT_CONFIG)
+                ollama["provider"] = "openai_compatible"
+                self.assertFalse(core.needs_first_run_wizard(ollama))
+
+                # Existing install with prior run timestamp in state.json
+                st_path.write_text(json.dumps({"last_run_ts": 1700000000.0}), encoding="utf-8")
+                self.assertFalse(core.needs_first_run_wizard(fresh))
+
+    def test_uninstall_cleanup_vbs_variants(self) -> None:
+        target = Path(r"C:\Users\Test\AppData\Local\AIMailChecker")
+        full_vbs = core._build_uninstall_cleanup_vbs(target, keep_cfg=False)
+        self.assertIn("fso.DeleteFolder target, True", full_vbs)
+        self.assertIn("For i = 1 To 30", full_vbs)
+        self.assertIn("WScript.ScriptFullName", full_vbs)
+
+        keep_vbs = core._build_uninstall_cleanup_vbs(target, keep_cfg=True)
+        self.assertIn('LCase(f.Name) <> "config.json"', keep_vbs)
+        self.assertIn("fso.DeleteFolder sf.Path, True", keep_vbs)
+        self.assertIn("SubFolders.Count = 0", keep_vbs)
+
+    def test_uninstall_shows_dialog_before_vbs_and_cleans_policies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            inst_dir = Path(tmp) / "AIMailChecker"
+            inst_dir.mkdir()
+            (inst_dir / "AIMailChecker.exe").write_bytes(b"MZ")
+            sm_dir = Path(tmp) / "StartMenu"
+            sm_dir.mkdir()
+
+            events = []
+
+            def fake_msgbox(_hwnd, text, _title, _flags):
+                events.append(("msgbox", str(text)))
+                return 6  # IDYES
+
+            def fake_popen(cmd, **_kwargs):
+                events.append(("popen", list(cmd)))
+
+            with (
+                patch.object(core, "get_per_user_install_dir", return_value=inst_dir),
+                patch.object(core, "get_start_menu_dir", return_value=sm_dir),
+                patch.object(core, "signal_running_tray_to_stop"),
+                patch.object(core, "close_other_app_windows", side_effect=lambda **_kw: events.append(("close_win", None)) or 1),
+                patch.object(core, "set_windows_autostart"),
+                patch.object(core, "_delete_reg_tree"),
+                patch.object(core, "is_aimail_protocol_trusted", return_value=True),
+                patch.object(
+                    core,
+                    "_write_and_launch_remove_trust_reg",
+                    side_effect=lambda: events.append(("policies_reg", None)) or Path(tmp) / "rm.reg",
+                ),
+                patch.object(core.logging, "shutdown", side_effect=lambda: events.append(("log_shutdown", None))),
+                patch.object(core.ctypes.windll.user32, "MessageBoxW", side_effect=fake_msgbox),
+                patch.object(core.subprocess, "Popen", side_effect=fake_popen),
+            ):
+                ok = core.uninstall_per_user(quiet=False, keep_config=False)
+
+            self.assertTrue(ok)
+            self.assertFalse(sm_dir.exists())
+            kinds = [e[0] for e in events]
+            self.assertIn("close_win", kinds)
+            self.assertIn("policies_reg", kinds)
+            self.assertIn("log_shutdown", kinds)
+            # Final completion MessageBox MUST happen BEFORE spawning wscript cleanup .vbs
+            last_msgbox_idx = max(i for i, e in enumerate(events) if e[0] == "msgbox")
+            popen_idx = next(i for i, e in enumerate(events) if e[0] == "popen")
+            self.assertLess(last_msgbox_idx, popen_idx)
+            self.assertEqual(events[popen_idx][1][0], "wscript.exe")
+            # Cleanup temp vbs created during test
+            vbs_arg = Path(events[popen_idx][1][-1])
+            if vbs_arg.exists():
+                vbs_arg.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,11 +13,13 @@ dist/
 # Local secrets, state, logs & exports
 config.json
 state.json
+SESSION_LOG.md
 logs/
 *.log
 *.msg
 *.tmp
 *.bak
+*.corrupt.*
 
 # IDE & OS
 .vscode/

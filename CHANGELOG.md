@@ -5,6 +5,28 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.7.3] — 2026-12-13
+
+### Added
+- **6-Step First-Run Setup Wizard (`src/ui.py`, `src/core.py`, `main.py`, `src/ui_i18n.py`):**
+  - Added a Windows 11 Fluent `SetupWizardWindow` with live 10-language switching (`uk`, `en`, `pl`, `de`, `es`, `fr`, `it`, `pt`, `tr`, `ru`), 6-step visual progress stepper, and layout-independent clipboard helpers:
+    1. Language selection & local-first privacy overview
+    2. AI Provider selection (Gemini / OpenAI / Claude / Local Ollama), API key creation/paste, connection check & optional Skip
+    3. Dynamic model selection with All / Free / Paid tier filter
+    4. Classic Outlook mailbox selection, digest scope (`combined` vs `per_mailbox`), and target folder
+    5. One-click Outlook links fix (`trust_aimail_protocol`), daily check schedule, lookback window & Windows autostart
+    6. Setup summary & optional immediate first mail check directly inside the wizard
+  - Automatically launches after fresh per-user installation via `InstallerWindow` while never interrupting existing upgraded users (`needs_first_run_wizard()`).
+  - Added `--wizard` CLI flag in `main.py`, a "Setup wizard" quick button in `SettingsWindow` sidebar footer, and background tray suppression while initial setup is incomplete.
+
+### Fixed
+- **Clean & Reliable Per-User Uninstaller (`src/core.py`):**
+  - Closed open log file handles (`logging.shutdown()`) and displayed the final completion dialog **before** spawning the silent UTF-16 `.vbs` folder-cleanup helper (with 30 retries), preventing the modal dialog from locking `%LOCALAPPDATA%\AIMailChecker` until `.vbs` timed out.
+  - Added `close_other_app_windows()` (`WM_CLOSE`) during install and uninstall so open Settings or Setup Wizard windows release file locks cleanly.
+  - Added automatic UAC `.reg` cleanup fallback during interactive uninstall whenever `HKCU\Software\Policies\Microsoft\Office\...\Trusted Protocols\...\aimail:` remains protected by Windows.
+
+---
+
 ## [0.7.2] — 2026-12-13
 
 ### Fixed

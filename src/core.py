@@ -56,6 +56,7 @@ DEFAULT_PROMPT = (
 )
 
 DEFAULT_CONFIG: Dict[str, Any] = {
+    "setup_completed": False,
     "provider": "gemini",
     "providers": {
         "gemini": {
@@ -413,6 +414,30 @@ def save_config(cfg: Dict[str, Any]) -> None:
     _atomic_write_json(get_config_path(), disk_cfg)
 
 
+def needs_first_run_wizard(cfg: Optional[Dict[str, Any]] = None) -> bool:
+    """Return True only for fresh unconfigured installs (never interrupts existing upgraded users)."""
+    data = cfg if cfg is not None else load_config()
+    if bool(data.get("setup_completed")):
+        return False
+    prov = str(data.get("provider") or "gemini").strip()
+    if prov == "openai_compatible":
+        return False
+    providers = data.get("providers") or {}
+    for cloud_key in ("gemini", "openai", "claude"):
+        pcfg = providers.get(cloud_key)
+        if isinstance(pcfg, dict) and str(pcfg.get("api_key") or "").strip():
+            return False
+    # If an existing install already ran checks previously, treat setup as completed
+    try:
+        if get_state_path().exists():
+            st = load_state()
+            if float(st.get("last_run_ts") or 0.0) > 0.0:
+                return False
+    except Exception:
+        pass
+    return True
+
+
 def _empty_state() -> Dict[str, Any]:
     return {
         "seen_ids": {},
@@ -610,6 +635,23 @@ def apply_trust_aimail_protocol() -> Tuple[bool, str]:
     return False, "Не вдалося записати політику Trusted Protocols у реєстр (перевірте права доступу)."
 
 
+def _write_and_launch_remove_trust_reg() -> Path:
+    """Write a UTF-16 .reg removal file for Office Trusted Protocols and open it for UAC confirmation."""
+    reg_path = Path(tempfile.gettempdir()) / "remove_trust_aimail_protocol.reg"
+    reg_content = (
+        "Windows Registry Editor Version 5.00\r\n\r\n"
+        "[-HKEY_CURRENT_USER\\Software\\Policies\\Microsoft\\Office\\16.0\\Common\\Security\\Trusted Protocols\\All Applications\\aimail:]\r\n"
+        "[-HKEY_CURRENT_USER\\Software\\Policies\\Microsoft\\Office\\15.0\\Common\\Security\\Trusted Protocols\\All Applications\\aimail:]\r\n"
+        "[-HKEY_CURRENT_USER\\Software\\Policies\\Microsoft\\Office\\14.0\\Common\\Security\\Trusted Protocols\\All Applications\\aimail:]\r\n"
+        "[-HKEY_CURRENT_USER\\Software\\Microsoft\\Office\\16.0\\Common\\Security\\Trusted Protocols\\All Applications\\aimail:]\r\n"
+        "[-HKEY_CURRENT_USER\\Software\\Microsoft\\Office\\15.0\\Common\\Security\\Trusted Protocols\\All Applications\\aimail:]\r\n"
+        "[-HKEY_CURRENT_USER\\Software\\Microsoft\\Office\\14.0\\Common\\Security\\Trusted Protocols\\All Applications\\aimail:]\r\n"
+    )
+    reg_path.write_text(reg_content, encoding="utf-16")
+    os.startfile(str(reg_path))
+    return reg_path
+
+
 def remove_trust_aimail_protocol() -> Tuple[bool, str]:
     for office_ver in ("16.0", "15.0", "14.0"):
         for prefix in (
@@ -627,20 +669,7 @@ def remove_trust_aimail_protocol() -> Tuple[bool, str]:
 
     # HKCU\Software\Policies requires UAC elevation to delete; open a standard .reg removal file
     try:
-        import tempfile
-
-        reg_path = Path(tempfile.gettempdir()) / "remove_trust_aimail_protocol.reg"
-        reg_content = (
-            "Windows Registry Editor Version 5.00\r\n\r\n"
-            "[-HKEY_CURRENT_USER\\Software\\Policies\\Microsoft\\Office\\16.0\\Common\\Security\\Trusted Protocols\\All Applications\\aimail:]\r\n"
-            "[-HKEY_CURRENT_USER\\Software\\Policies\\Microsoft\\Office\\15.0\\Common\\Security\\Trusted Protocols\\All Applications\\aimail:]\r\n"
-            "[-HKEY_CURRENT_USER\\Software\\Policies\\Microsoft\\Office\\14.0\\Common\\Security\\Trusted Protocols\\All Applications\\aimail:]\r\n"
-            "[-HKEY_CURRENT_USER\\Software\\Microsoft\\Office\\16.0\\Common\\Security\\Trusted Protocols\\All Applications\\aimail:]\r\n"
-            "[-HKEY_CURRENT_USER\\Software\\Microsoft\\Office\\15.0\\Common\\Security\\Trusted Protocols\\All Applications\\aimail:]\r\n"
-            "[-HKEY_CURRENT_USER\\Software\\Microsoft\\Office\\14.0\\Common\\Security\\Trusted Protocols\\All Applications\\aimail:]\r\n"
-        )
-        reg_path.write_text(reg_content, encoding="utf-16")
-        os.startfile(str(reg_path))
+        _write_and_launch_remove_trust_reg()
         return (
             True,
             "Ключ у гілці Policies захищений Windows — відкрито запит на видалення в Редакторі реєстру.\n\n"
@@ -731,6 +760,56 @@ def signal_running_tray_to_stop(wait_sec: float = 2.0) -> None:
         time.sleep(wait_sec)
 
 
+def close_other_app_windows(wait_sec: float = 0.5) -> int:
+    """Gracefully send WM_CLOSE to other top-level AIMC GUI windows (Settings / Setup Wizard)."""
+    if sys.platform != "win32":
+        return 0
+    closed = 0
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        enum_proc_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [enum_proc_t, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.PostMessageW.restype = wintypes.BOOL
+
+        my_pid = os.getpid()
+        WM_CLOSE = 0x0010
+        targets = []
+
+        @enum_proc_t
+        def _cb(hwnd: int, _lparam: int) -> bool:
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if int(pid.value) == my_pid:
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value or ""
+            if APP_NAME in title:
+                targets.append(hwnd)
+            return True
+
+        user32.EnumWindows(_cb, 0)
+        for hwnd in targets:
+            if user32.PostMessageW(hwnd, WM_CLOSE, 0, 0):
+                closed += 1
+        if closed > 0 and wait_sec > 0:
+            time.sleep(wait_sec)
+    except Exception as exc:
+        logger.debug("close_other_app_windows skipped: %s", exc)
+    return closed
+
+
 def _delete_reg_tree(root: int, subkey: str) -> None:
     # Open with KEY_READ (not KEY_ALL_ACCESS) because HKCU\Software\Policies denies WRITE_DAC/OWNER
     children = []
@@ -801,6 +880,7 @@ def install_per_user(
     quiet: bool = False,
     progress_cb: Optional[Callable[[int, str], None]] = None,
     include_trust: bool = True,
+    language: Optional[str] = None,
 ) -> Path:
     def _report(pct: int, msg: str) -> None:
         if progress_cb is not None:
@@ -812,6 +892,7 @@ def install_per_user(
     is_frozen = bool(getattr(sys, "frozen", False))
     _report(10, "Зупинка попереднього фонового процесу...")
     signal_running_tray_to_stop(wait_sec=1.5)
+    close_other_app_windows(wait_sec=0.4)
 
     _report(30, "Копіювання файлів програми та іконок...")
     if is_frozen:
@@ -905,6 +986,8 @@ def install_per_user(
             logger.warning("Failed to read existing config.json during install: %s", exc)
 
     existing_cfg.setdefault("schedule", {})["autostart_windows"] = bool(enable_autostart)
+    if language and not cfg_file.exists():
+        existing_cfg.setdefault("prompt", {})["language"] = str(language)
 
     # Auto-detect and pre-fill target_store for AI Digest if not set yet
     ol_cfg = existing_cfg.setdefault("outlook", {})
@@ -943,6 +1026,43 @@ def install_per_user(
     return install_dir
 
 
+def _build_uninstall_cleanup_vbs(per_user_dir: Path, keep_cfg: bool = False) -> str:
+    """Build a silent UTF-16 VBScript that removes the install folder cleanly after process exit."""
+    escaped_dir = str(per_user_dir).replace('"', '""')
+    if keep_cfg:
+        delete_body = (
+            "  For Each f In fso.GetFolder(target).Files\r\n"
+            '    If LCase(f.Name) <> "config.json" Then fso.DeleteFile f.Path, True\r\n'
+            "  Next\r\n"
+            "  For Each sf In fso.GetFolder(target).SubFolders\r\n"
+            "    fso.DeleteFolder sf.Path, True\r\n"
+            "  Next\r\n"
+            '  If Not fso.FileExists(target & "\\AIMailChecker.exe") And fso.GetFolder(target).SubFolders.Count = 0 Then Exit For\r\n'
+        )
+    else:
+        delete_body = (
+            "  If fso.FolderExists(target) Then fso.DeleteFolder target, True\r\n"
+            "  If Not fso.FolderExists(target) Then Exit For\r\n"
+        )
+    return (
+        'Set fso = CreateObject("Scripting.FileSystemObject")\r\n'
+        "WScript.Sleep 1200\r\n"
+        f'target = "{escaped_dir}"\r\n'
+        "For i = 1 To 30\r\n"
+        "  On Error Resume Next\r\n"
+        "  If fso.FolderExists(target) Then\r\n"
+        f"{delete_body}"
+        "  Else\r\n"
+        "    Exit For\r\n"
+        "  End If\r\n"
+        "  On Error GoTo 0\r\n"
+        "  WScript.Sleep 500\r\n"
+        "Next\r\n"
+        "On Error Resume Next\r\n"
+        "fso.DeleteFile WScript.ScriptFullName, True\r\n"
+    )
+
+
 def uninstall_per_user(quiet: bool = False, keep_config: Optional[bool] = None) -> bool:
     if not quiet:
         ans = ctypes.windll.user32.MessageBoxW(
@@ -966,7 +1086,8 @@ def uninstall_per_user(quiet: bool = False, keep_config: Optional[bool] = None) 
             keep_config = (keep_ans == 6)
     keep_cfg = bool(keep_config)
 
-    signal_running_tray_to_stop(wait_sec=2.0)
+    signal_running_tray_to_stop(wait_sec=1.5)
+    close_other_app_windows(wait_sec=0.5)
 
     try:
         set_windows_autostart(False)
@@ -981,48 +1102,40 @@ def uninstall_per_user(quiet: bool = False, keep_config: Optional[bool] = None) 
         ):
             _delete_reg_tree(winreg.HKEY_CURRENT_USER, prefix)
 
+    policies_reg_opened = False
+    if is_aimail_protocol_trusted() and not quiet:
+        try:
+            _write_and_launch_remove_trust_reg()
+            policies_reg_opened = True
+        except Exception as exc:
+            logger.warning("Failed to launch Policies Trusted Protocols cleanup .reg: %s", exc)
+
     sm_dir = get_start_menu_dir()
     if sm_dir.exists():
         shutil.rmtree(sm_dir, ignore_errors=True)
 
     _delete_reg_tree(winreg.HKEY_CURRENT_USER, UNINSTALL_REG_KEY)
 
+    # Release open log file handles inside %LOCALAPPDATA%\AIMailChecker\logs before folder deletion
+    try:
+        logging.shutdown()
+    except Exception:
+        pass
+
+    # Show completion dialog BEFORE spawning cleanup .vbs so waiting on user click never exhausts .vbs retries
+    if not quiet:
+        done_msg = f"{APP_NAME} успішно видалено для поточного користувача."
+        if policies_reg_opened:
+            done_msg += (
+                "\n\nЯкщо відкрився запит Редактора реєстру для видалення ключа Office Policies — "
+                "підтвердьте його («Так»)."
+            )
+        ctypes.windll.user32.MessageBoxW(None, done_msg, APP_NAME, 0x40)
+
     per_user_dir = get_per_user_install_dir()
     if per_user_dir.exists():
         vbs_path = Path(tempfile.gettempdir()) / f"aimc_cleanup_{os.getpid()}.vbs"
-        escaped_dir = str(per_user_dir).replace('"', '""')
-        if keep_cfg:
-            delete_body = (
-                "  For Each f In fso.GetFolder(target).Files\r\n"
-                '    If LCase(f.Name) <> "config.json" Then fso.DeleteFile f.Path, True\r\n'
-                "  Next\r\n"
-                "  For Each sf In fso.GetFolder(target).SubFolders\r\n"
-                "    fso.DeleteFolder sf.Path, True\r\n"
-                "  Next\r\n"
-                '  If Not fso.FileExists(target & "\\AIMailChecker.exe") Then Exit For\r\n'
-            )
-        else:
-            delete_body = (
-                "  If fso.FolderExists(target) Then fso.DeleteFolder target, True\r\n"
-                "  If Not fso.FolderExists(target) Then Exit For\r\n"
-            )
-        vbs_code = (
-            'Set fso = CreateObject("Scripting.FileSystemObject")\r\n'
-            "WScript.Sleep 2500\r\n"
-            f'target = "{escaped_dir}"\r\n'
-            "For i = 1 To 15\r\n"
-            "  On Error Resume Next\r\n"
-            "  If fso.FolderExists(target) Then\r\n"
-            f"{delete_body}"
-            "  Else\r\n"
-            "    Exit For\r\n"
-            "  End If\r\n"
-            "  On Error GoTo 0\r\n"
-            "  WScript.Sleep 500\r\n"
-            "Next\r\n"
-            "On Error Resume Next\r\n"
-            "fso.DeleteFile WScript.ScriptFullName, True\r\n"
-        )
+        vbs_code = _build_uninstall_cleanup_vbs(per_user_dir, keep_cfg=keep_cfg)
         try:
             vbs_path.write_text(vbs_code, encoding="utf-16")
             subprocess.Popen(
@@ -1037,11 +1150,4 @@ def uninstall_per_user(quiet: bool = False, keep_config: Optional[bool] = None) 
         except Exception:
             pass
 
-    if not quiet:
-        ctypes.windll.user32.MessageBoxW(
-            None,
-            f"{APP_NAME} успішно видалено для поточного користувача.",
-            APP_NAME,
-            0x40,
-        )
     return True

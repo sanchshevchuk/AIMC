@@ -55,6 +55,17 @@ class TestI18nAndCLI(unittest.TestCase):
                 app_main.main()
             self.assertEqual(ctx.exception.code, 2)
 
+    def test_cli_wizard_flag_dispatches(self) -> None:
+        with (
+            patch("sys.argv", ["main.py", "--wizard"]),
+            patch.object(app_main, "setup_logging"),
+            patch.object(app_main, "cleanup_stale_update_backups"),
+            patch("src.ui.open_setup_wizard") as mock_wizard,
+        ):
+            rc = app_main.main()
+            self.assertEqual(rc, 0)
+            mock_wizard.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
