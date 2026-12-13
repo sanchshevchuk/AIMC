@@ -1,0 +1,11 @@
+Windows Registry Editor Version 5.00
+
+; Adds the local aimail: protocol to Microsoft Office Trusted Protocols (HKCU).
+; All other Outlook security warnings remain active.
+; Restart Outlook once after importing.
+
+[HKEY_CURRENT_USER\Software\Policies\Microsoft\Office\16.0\Common\Security\Trusted Protocols\All Applications\aimail:]
+
+[HKEY_CURRENT_USER\Software\Policies\Microsoft\Office\15.0\Common\Security\Trusted Protocols\All Applications\aimail:]
+
+[HKEY_CURRENT_USER\Software\Policies\Microsoft\Office\14.0\Common\Security\Trusted Protocols\All Applications\aimail:]

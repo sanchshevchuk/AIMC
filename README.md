@@ -1,0 +1,161 @@
+# AIMC — AI Mail Checker `v0.6`
+
+![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Server%20RDS-0F2942?style=flat-square)
+![Outlook](https://img.shields.io/badge/Outlook-Classic%202010--365-0284C7?style=flat-square)
+![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square)
+![License](https://img.shields.io/badge/license-MIT-0F766E?style=flat-square)
+
+A lightweight local AI assistant for **Classic Outlook on Windows** that automatically analyzes incoming mail across all connected mailboxes and delivers a clean, compact HTML digest directly into your local **`AI Digest`** folder inside Outlook.
+
+---
+
+## Key Features
+
+- **Direct Classic Outlook Integration (COM/MAPI):** No mail passwords, no IMAP/SMTP credentials, and no cloud add-ins. Reads all active stores in your Outlook profile (Exchange, IMAP, POP3, local PST).
+- **Compact Executive HTML Digest:**
+  - **Urgent & Deadlines** — critical requests, deadlines, overdue items;
+  - **Needs Attention** — actionable work emails awaiting reply or decision;
+  - **Invoices & Payments** — unpaid bills and renewals with a structured `Amount | Due` strip and attachment chips;
+  - **FYI** — compact 2-column summary table of informational and already-handled threads.
+- **Reply & Forward Awareness:** Cross-checks incoming mail against **`Sent Items`** (via `ConversationID` and forwarded attachments across mailboxes), accounts for `To` vs `CC`, moves handled items into FYI, and displays human-readable turnaround badges (`replied same day`, `replied in N days`).
+- **One-Click Jump to Original (`aimail://`):** Clicking any email subject opens the original message directly inside Classic Outlook.
+- **Multi-Provider AI Support:**
+  - **Google Gemini API** (automatic retry & model fallback on `503/429`, Free tier / Pro filter);
+  - **OpenAI (ChatGPT API)**;
+  - **Anthropic Claude API**;
+  - **OpenAI-compatible / Local Ollama** (for 100% offline, private analysis).
+- **Windows 11 Fluent Desktop UI & System Tray Monitor:**
+  - DPI-aware interface with left navigation rail, 3-tile config overview, and live run history table;
+  - Automatic checks on Outlook launch (with sync delay) and on a daily schedule;
+  - Native Win32 `OUTLOOK.EXE` process watcher isolated per RDP session;
+  - Windows toast notifications for Outlook start, manual checks, and results;
+  - **5 Live Tray Icon Indicators:**
+
+| State | Meaning |
+| :--- | :--- |
+| Calm icon | All digests read or Outlook is closed |
+| Green dot | New unread digest available in `AI Digest` |
+| Red `!` | Unread digest contains urgent items |
+| Amber `...` | Mail check and AI analysis in progress |
+| Red `×` | Error occurred during check (see logs) |
+
+- **Built-in Self-Updater (GitHub Releases):**
+  - Automatically checks [GitHub Releases](https://github.com/sanchshevchuk/AIMC/releases) once every 24 hours (or on demand from the tray / sidebar).
+  - Downloads and verifies `AIMailChecker.exe` (PE header + SHA-256 checksum), swaps only the executable, and restarts automatically — **never overwriting `config.json`, `state.json`, or logs**.
+
+---
+
+## Compatibility
+
+- **Supported:** All **Classic Outlook** desktop editions for Windows — **Outlook 2010, 2013, 2016, 2019, 2021, 2024, and Microsoft 365 Classic** (32-bit and 64-bit), including multi-user **Windows Server / RDS**.
+- **Not supported:** "New Outlook for Windows" (`olk.exe`), as Microsoft does not expose COM/MAPI automation in it.
+
+---
+
+## Quick Start
+
+### Option 1. Portable Windows Executable (Recommended for End Users)
+
+No Python installation or administrator rights required:
+
+1. Download **`AIMailChecker.exe`** from the latest [GitHub Release](https://github.com/sanchshevchuk/AIMC/releases/latest).
+2. Run once to install for the current user (`%LOCALAPPDATA%\AIMailChecker`):
+
+```powershell
+AIMailChecker.exe --install
+```
+
+This sets up Start Menu shortcuts, Windows tray autostart (enabled by default), the `aimail://` protocol, Office Trusted Protocols, and a standard entry in Windows **Apps & Features**, then opens the Settings window.
+
+Future updates can be installed in **one click** directly inside the app without losing any settings.
+
+### Option 2. Run from Source (Developers)
+
+Requirements: **Windows 10/11 or Windows Server**, **Python 3.10+**, **Classic Outlook**.
+
+```powershell
+git clone https://github.com/sanchshevchuk/AIMC.git
+cd AIMC
+install.bat
+```
+
+To build a standalone `.exe` locally:
+
+```powershell
+build_exe.bat
+```
+
+---
+
+## Daily Usage
+
+- **`start_tray.bat`** (or Start Menu shortcut **AI Mail Checker**) — starts the background tray monitor. Clicking the tray icon opens the Control Center window.
+- **`open_settings.bat`** — opens the Settings & Control Center window directly.
+- **`check_now.bat`** — runs a one-off full mail check from the terminal.
+- **`uninstall.bat`** (or Windows **Apps & Features**) — cleanly removes the app for the current user (**your Outlook emails and `AI Digest` folder are never deleted**).
+
+> **Note on Outlook security prompts for `aimail://`:**  
+> AIMC automatically registers `aimail:` in `HKCU\Software\Policies\Microsoft\Office\...\Trusted Protocols` during installation. If Outlook still prompts on click, use the **Trusted Protocols** button in the **Outlook & Mailboxes** tab (or import `trust_aimail_protocol.reg`) and restart Outlook once.
+
+---
+
+## CLI Arguments
+
+```powershell
+main.py                                        # Run in Windows system tray
+main.py --settings                             # Open Settings & Control Center UI
+main.py --check-now                            # Check new (unseen) emails
+main.py --check-now --all                      # Check all emails within lookback window
+main.py --check-now --all --offline-preview    # Generate preview digest without AI API
+main.py --check-update                         # Check GitHub Releases for a newer version
+main.py --install [--quiet]                    # Per-user install (no admin rights)
+main.py --uninstall [--quiet]                  # Per-user uninstall
+main.py --list-stores                          # List connected Outlook mailboxes
+main.py --test-ai                              # Test AI provider connectivity
+main.py --register-protocol                    # Re-register aimail:// protocol handler
+main.py --verbose                              # Enable verbose debug logging
+```
+
+---
+
+## Configuration & Privacy
+
+- Configuration template: [config.example.json](config.example.json). Your local `config.json` (API keys), `state.json`, and `logs/` are excluded via `.gitignore`.
+- AIMC **never stores mail passwords** and **never sends outbound emails** — digests are saved locally as `IPM.Post` items inside your Outlook `AI Digest` folder.
+- Only cleaned excerpts of selected incoming emails (up to 1,400 characters each) are sent to your chosen AI provider. For 100% local processing, select **OpenAI-compatible / Local Ollama** (`http://localhost:11434/v1`).
+
+---
+
+## Project Structure
+
+```text
+AIMC/
+├── main.py                      # Entry point & CLI
+├── run_tray.pyw                 # Windowless tray launcher (pythonw)
+├── src/
+│   ├── __init__.py              # App metadata, version & GitHub repo config
+│   ├── core.py                  # Config/state management, registry, per-user installer
+│   ├── outlook.py               # Classic Outlook COM/MAPI client & HTML digest builder
+│   ├── ai.py                    # Multi-provider AI client & chunked check orchestrator
+│   ├── updater.py               # GitHub Releases self-updater with SHA-256 verification
+│   └── ui.py                    # Windows 11 Fluent Tkinter GUI & system tray monitor
+├── assets/                      # App icons, uninstaller icon, and 5 tray state icons
+├── .github/workflows/
+│   └── release.yml              # Automated Windows .exe build & GitHub Release workflow
+├── config.example.json          # Sample configuration template
+├── requirements.txt             # Python dependencies
+├── trust_aimail_protocol.reg    # Office Trusted Protocols registry file (Office 2010–365)
+├── install.bat / uninstall.bat  # Per-user install & uninstall scripts
+├── build_exe.bat                # Local PyInstaller .exe build script
+├── start_tray.bat / open_settings.bat / check_now.bat
+├── PROJECT_LOG.md               # Release changelog
+└── LICENSE                      # MIT License
+```
+
+---
+
+## Author & License
+
+**Oleksandr Shevchuk**  
+Release notes: [PROJECT_LOG.md](PROJECT_LOG.md)  
+Licensed under the [MIT License](LICENSE).

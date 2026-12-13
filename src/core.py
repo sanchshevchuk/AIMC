@@ -1,0 +1,601 @@
+import copy
+import ctypes
+import datetime
+import hashlib
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import time
+import winreg
+from pathlib import Path
+from typing import Any, Dict, Iterable, Optional, Set, Tuple
+
+import pythoncom
+import win32com.client
+
+from . import APP_NAME, AUTHOR_NAME, __version__
+
+logger = logging.getLogger(__name__)
+
+RETENTION_SECONDS = 30 * 24 * 3600
+LINK_RETENTION_SECONDS = 60 * 24 * 3600
+HISTORY_MAX_ITEMS = 30
+UNINSTALL_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\AIMailChecker"
+STOP_EVENT_NAME = "Local\\AIMailCheckerStopEvent"
+RUN_MUTEX_NAME = "Local\\AIMailCheckerRunMutex"
+
+DEFAULT_PROMPT = (
+    "Проаналізуй вхідні електронні листи і допоможи власнику скриньки нічого важливого не пропустити.\n"
+    "1. У категорію 'urgent' додай ЛИШЕ реальні термінові листи, дедлайни, прострочки, критичні питання "
+    "від клієнтів, партнерів, керівництва чи юридичні питання (крім рахунків на оплату). "
+    "НІКОЛИ не додавай у 'urgent' підтвердження вже виконаних оплат/дій або листи з дією «Взяти до відома» — їм місце у 'fyi'.\n"
+    "2. У категорію 'invoices' ОБОВ'ЯЗКОВО виділи окремо ЛИШЕ неопрацьовані/неоплачені рахунки на оплату, інвойси, "
+    "рахунки-фактури, акти, вимоги оплати та продовження сервісів (вкажи суму, валюту і термін оплати). "
+    "Якщо рахунок уже має статус 'Переслано' / 'Є відповідь' АБО серед листів є пізніший лист (навіть в іншому ланцюжку) "
+    "про оплату/погодження/передачу в оплату — НЕ додавай його в 'invoices', перенеси в 'fyi' або пропусти. "
+    "Дублі одного рахунку об'єднуй в один пункт.\n"
+    "3. У категорію 'important' додай інші робочі листи, які очікують відповіді або рішення.\n"
+    "4. У категорію 'fyi' додай лише змістовні робочі/особисті листи до відома (коротко, 1 рядок).\n"
+    "5. У 'skipped_count' (повністю приховуй навіть із 'fyi'!) відправляй: рекламу, промо, новини, "
+    "одноразові коди підтвердження/OTP, тестові повідомлення (Outlook/test), автоматичні сповіщення "
+    "Google/Maps/YouTube/Apple (геодані, хронологія, підписки) та спам.\n"
+    "6. Об'єднуй кілька листів з одного ланцюжка (однієї теми/RE:) в ОДИН підсумковий пункт "
+    "(вказуй 'email_index' найновішого листа в ланцюжку).\n"
+    "7. Звертай увагу на поля 'Кому' vs 'Копія (CC)' та статус відповіді: "
+    "якщо власник скриньки стоїть лише в 'Копія (CC)', не приписуй йому задачу іншого виконавця "
+    "(позначай як контроль/до відома). Якщо на лист уже стоїть статус 'Є відповідь' або 'Переслано' — "
+    "НЕ додавай його ні в 'urgent', ні в 'invoices', ні в 'important' (перенось у 'fyi' або пропускай), "
+    "хіба що у вашій відповіді прямо зазначено невиконану обіцянку. "
+    "Для кожного листа збережи точний 'email_index', скриньку (mailbox) та короткий цілісний рекап (1-2 речення: суть, дедлайн і що потрібно зробити)."
+)
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "provider": "gemini",
+    "providers": {
+        "gemini": {
+            "api_key": "",
+            "model": "gemini-flash-lite-latest",
+            "base_url": "https://generativelanguage.googleapis.com/v1beta",
+        },
+        "openai": {
+            "api_key": "",
+            "model": "gpt-4.1-mini",
+            "base_url": "https://api.openai.com/v1",
+        },
+        "claude": {
+            "api_key": "",
+            "model": "claude-haiku-4-5",
+            "base_url": "https://api.anthropic.com/v1",
+        },
+        "openai_compatible": {
+            "api_key": "ollama",
+            "model": "qwen2.5:7b",
+            "base_url": "http://localhost:11434/v1",
+        },
+    },
+    "outlook": {
+        "selected_stores": [],
+        "target_store": "",
+        "digest_folder_name": "AI Digest",
+        "digest_scope": "combined",
+        "lookback_hours": 24,
+        "max_emails_per_store": 50,
+        "only_unread": False,
+        "skip_replied": False,
+        "skip_bulk": True,
+        "exclude_senders": [
+            "noreply@",
+            "no-reply@",
+            "donotreply@",
+            "mailer-daemon@",
+            "newsletter@",
+        ],
+    },
+    "schedule": {
+        "check_on_outlook_start": True,
+        "outlook_start_delay_sec": 45,
+        "times": ["09:00", "17:00"],
+        "min_interval_minutes": 30,
+        "autostart_windows": True,
+    },
+    "prompt": {
+        "language": "uk",
+        "custom_instructions": DEFAULT_PROMPT,
+    },
+    "updates": {
+        "auto_check": True,
+        "check_interval_hours": 24,
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Paths, Config & State
+# ---------------------------------------------------------------------------
+
+def get_app_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def get_asset_path(filename: str) -> Path:
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidate = Path(meipass) / "assets" / filename
+        if candidate.exists():
+            return candidate
+    return get_app_dir() / "assets" / filename
+
+
+def get_config_path() -> Path:
+    return get_app_dir() / "config.json"
+
+
+def get_state_path() -> Path:
+    return get_app_dir() / "state.json"
+
+
+def get_log_dir() -> Path:
+    log_dir = get_app_dir() / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    return log_dir
+
+
+def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    result = copy.deepcopy(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(result.get(k), dict):
+            result[k] = _deep_merge(result[k], v)
+        else:
+            result[k] = copy.deepcopy(v)
+    return result
+
+
+def load_config() -> Dict[str, Any]:
+    cfg_path = get_config_path()
+    if not cfg_path.exists():
+        return copy.deepcopy(DEFAULT_CONFIG)
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            return _deep_merge(DEFAULT_CONFIG, json.load(f))
+    except Exception:
+        return copy.deepcopy(DEFAULT_CONFIG)
+
+
+def save_config(cfg: Dict[str, Any]) -> None:
+    with open(get_config_path(), "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+
+
+def _empty_state() -> Dict[str, Any]:
+    return {
+        "seen_ids": {},
+        "links": {},
+        "history": [],
+        "last_run_ts": 0.0,
+        "last_run_str": "",
+        "last_status": "",
+        "last_scheduled_slots": {},
+        "last_update_check_ts": 0.0,
+        "notified_update_version": "",
+    }
+
+
+def load_state() -> Dict[str, Any]:
+    path = get_state_path()
+    if not path.exists():
+        return _empty_state()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for k, v in _empty_state().items():
+            data.setdefault(k, v)
+        return data
+    except Exception:
+        return _empty_state()
+
+
+def save_state(state: Dict[str, Any]) -> None:
+    now = time.time()
+    state["seen_ids"] = {
+        k: v
+        for k, v in state.get("seen_ids", {}).items()
+        if isinstance(v, (int, float)) and now - v <= RETENTION_SECONDS
+    }
+    state["links"] = {
+        k: v
+        for k, v in state.get("links", {}).items()
+        if isinstance(v, dict) and now - float(v.get("ts", 0)) <= LINK_RETENTION_SECONDS
+    }
+    history = state.get("history")
+    if isinstance(history, list):
+        state["history"] = [h for h in history if isinstance(h, dict)][:HISTORY_MAX_ITEMS]
+    else:
+        state["history"] = []
+    with open(get_state_path(), "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+
+def append_run_history(
+    state: Dict[str, Any],
+    status: str,
+    trigger: str,
+    message: str,
+    details: str = "",
+) -> None:
+    now = datetime.datetime.now()
+    entry = {
+        "ts": time.time(),
+        "time": now.strftime("%d.%m %H:%M"),
+        "trigger": (trigger or "Перевірка").strip(),
+        "status": status,  # "ok" | "empty" | "error"
+        "message": " ".join(str(message or "").split())[:220],
+        "details": str(details or message or "").strip()[:1500],
+    }
+    history = state.get("history")
+    if not isinstance(history, list):
+        history = []
+    history.insert(0, entry)
+    state["history"] = history[:HISTORY_MAX_ITEMS]
+
+
+def get_seen_id_set(state: Dict[str, Any]) -> Set[str]:
+    return set(state.get("seen_ids", {}).keys())
+
+
+def mark_ids_seen(state: Dict[str, Any], entry_ids: Iterable[str]) -> None:
+    now = time.time()
+    seen = state.setdefault("seen_ids", {})
+    for eid in entry_ids:
+        if eid:
+            seen[eid] = now
+
+
+def register_email_link(state: Dict[str, Any], entry_id: str, store_id: str = "") -> str:
+    token = hashlib.sha256(f"{store_id}:{entry_id}".encode("utf-8")).hexdigest()[:12]
+    state.setdefault("links", {})[token] = {
+        "entry_id": entry_id,
+        "store_id": store_id,
+        "ts": time.time(),
+    }
+    return f"aimail://open/{token}"
+
+
+def resolve_email_link(token: str) -> Optional[Tuple[str, str]]:
+    entry = load_state().get("links", {}).get(token)
+    if not isinstance(entry, dict):
+        return None
+    eid = str(entry.get("entry_id") or "")
+    sid = str(entry.get("store_id") or "")
+    return (eid, sid) if eid else None
+
+
+# ---------------------------------------------------------------------------
+# Windows Registry, Per-User Installer & Uninstaller
+# ---------------------------------------------------------------------------
+
+def get_per_user_install_dir() -> Path:
+    local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    return Path(local_app) / "AIMailChecker"
+
+
+def get_start_menu_dir() -> Path:
+    roaming = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+    return Path(roaming) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / APP_NAME
+
+
+def _resolve_launch_target(install_dir: Path, is_frozen: bool) -> Tuple[str, str]:
+    if is_frozen:
+        return str(install_dir / "AIMailChecker.exe"), ""
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    exe = str(pythonw if pythonw.exists() else sys.executable)
+    return exe, f'"{install_dir / "main.py"}"'
+
+
+def _register_protocol_cmd(open_cmd: str, include_trust: bool = False) -> None:
+    base = r"Software\Classes\aimail"
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base) as key:
+        winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "URL:AI Mail Checker Protocol")
+        winreg.SetValueEx(key, "URL Protocol", 0, winreg.REG_SZ, "")
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base + r"\shell\open\command") as cmd_key:
+        winreg.SetValueEx(cmd_key, "", 0, winreg.REG_SZ, open_cmd)
+
+    if include_trust:
+        for office_ver in ("16.0", "15.0", "14.0"):
+            for prefix in (
+                rf"Software\Policies\Microsoft\Office\{office_ver}\Common\Security\Trusted Protocols\All Applications\aimail:",
+                rf"Software\Microsoft\Office\{office_ver}\Common\Security\Trusted Protocols\All Applications\aimail:",
+            ):
+                try:
+                    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, prefix):
+                        pass
+                except Exception:
+                    pass
+
+
+def _join_cmd(exe: str, base_args: str, extra: str = "") -> str:
+    return " ".join(part for part in (f'"{exe}"', base_args, extra) if part)
+
+
+def register_url_protocol(include_trust: bool = False) -> None:
+    exe, base_args = _resolve_launch_target(get_app_dir(), bool(getattr(sys, "frozen", False)))
+    _register_protocol_cmd(_join_cmd(exe, base_args, '--open "%1"'), include_trust=include_trust)
+
+
+def is_aimail_protocol_trusted() -> bool:
+    for office_ver in ("16.0", "15.0", "14.0"):
+        subkey = rf"Software\Policies\Microsoft\Office\{office_ver}\Common\Security\Trusted Protocols\All Applications\aimail:"
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def apply_trust_aimail_protocol() -> Tuple[bool, str]:
+    try:
+        register_url_protocol(include_trust=True)
+        if is_aimail_protocol_trusted():
+            return (
+                True,
+                "Протокол aimail:// успішно додано до довірених протоколів Microsoft Office (Trusted Protocols).\n\n"
+                "Перезапустіть Outlook 1 раз, щоб попередження безпеки при кліку «Відкрити →» більше не з'являлися.",
+            )
+    except Exception as exc:
+        logger.warning("Direct registry trust_aimail_protocol failed: %s", exc)
+
+    reg_file = get_app_dir() / "trust_aimail_protocol.reg"
+    if reg_file.exists():
+        try:
+            os.startfile(str(reg_file))
+            return (
+                True,
+                "Відкрито файл trust_aimail_protocol.reg — підтвердьте додавання в реєстр та перезапустіть Outlook.",
+            )
+        except Exception as exc:
+            return False, f"Не вдалося застосувати trust_aimail_protocol.reg: {exc}"
+
+    return False, "Не вдалося записати політику Trusted Protocols у реєстр (перевірте права доступу)."
+
+
+def remove_trust_aimail_protocol() -> Tuple[bool, str]:
+    for office_ver in ("16.0", "15.0", "14.0"):
+        for prefix in (
+            rf"Software\Policies\Microsoft\Office\{office_ver}\Common\Security\Trusted Protocols\All Applications\aimail:",
+            rf"Software\Microsoft\Office\{office_ver}\Common\Security\Trusted Protocols\All Applications\aimail:",
+        ):
+            _delete_reg_tree(winreg.HKEY_CURRENT_USER, prefix)
+
+    if is_aimail_protocol_trusted():
+        return False, "Не вдалося видалити запис Trusted Protocols із реєстру (можливо, обмежено політиками)."
+    return (
+        True,
+        "Запис trust_aimail_protocol видалено з Office Trusted Protocols.\n\n"
+        "Перезапустіть Outlook 1 раз, щоб повернути стандартне вікно підтвердження безпеки.",
+    )
+
+
+def set_windows_autostart(enabled: bool, command_override: str = "") -> None:
+    run_key = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    if not command_override:
+        if getattr(sys, "frozen", False):
+            command_override = f'"{sys.executable}"'
+        else:
+            pythonw = Path(sys.executable).with_name("pythonw.exe")
+            exe = str(pythonw if pythonw.exists() else sys.executable)
+            command_override = f'"{exe}" "{get_app_dir() / "run_tray.pyw"}"'
+
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run_key, 0, winreg.KEY_SET_VALUE) as key:
+        if enabled:
+            winreg.SetValueEx(key, "AIMailChecker", 0, winreg.REG_SZ, command_override)
+        else:
+            try:
+                winreg.DeleteValue(key, "AIMailChecker")
+            except FileNotFoundError:
+                pass
+
+
+def sync_installed_version_meta() -> None:
+    """Keep DisplayVersion in Windows Uninstall registry synced after auto-updates."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, UNINSTALL_REG_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, __version__)
+    except OSError:
+        pass
+
+
+def signal_running_tray_to_stop(wait_sec: float = 2.0) -> None:
+    handle = ctypes.windll.kernel32.OpenEventW(0x0002, False, STOP_EVENT_NAME)
+    if handle:
+        try:
+            ctypes.windll.kernel32.SetEvent(handle)
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+        time.sleep(wait_sec)
+
+
+def _delete_reg_tree(root: int, subkey: str) -> None:
+    try:
+        with winreg.OpenKey(root, subkey, 0, winreg.KEY_ALL_ACCESS) as key:
+            while True:
+                try:
+                    _delete_reg_tree(root, f"{subkey}\\{winreg.EnumKey(key, 0)}")
+                except OSError:
+                    break
+        winreg.DeleteKey(root, subkey)
+    except OSError:
+        pass
+
+
+def _create_shortcut(
+    lnk_path: Path,
+    target: str,
+    arguments: str = "",
+    working_dir: str = "",
+    description: str = "",
+    icon_location: str = "",
+) -> None:
+    lnk_path.parent.mkdir(parents=True, exist_ok=True)
+    pythoncom.CoInitialize()
+    try:
+        shell = win32com.client.Dispatch("WScript.Shell")
+        sc = shell.CreateShortCut(str(lnk_path))
+        sc.TargetPath = target
+        sc.Arguments = arguments
+        sc.WorkingDirectory = working_dir
+        sc.Description = description
+        if icon_location:
+            sc.IconLocation = icon_location
+        sc.Save()
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def install_per_user(enable_autostart: bool = True, quiet: bool = False) -> Path:
+    is_frozen = bool(getattr(sys, "frozen", False))
+    signal_running_tray_to_stop(wait_sec=1.5)
+
+    if is_frozen:
+        install_dir = get_per_user_install_dir()
+        install_dir.mkdir(parents=True, exist_ok=True)
+        src_exe = Path(sys.executable).resolve()
+        dst_exe = install_dir / "AIMailChecker.exe"
+        if src_exe != dst_exe:
+            shutil.copy2(src_exe, dst_exe)
+        assets_dst = install_dir / "assets"
+        assets_dst.mkdir(parents=True, exist_ok=True)
+        for icon_name in ("app.ico", "uninstall.ico"):
+            src_ico = get_asset_path(icon_name)
+            if src_ico.exists():
+                shutil.copy2(src_ico, assets_dst / icon_name)
+        src_reg = src_exe.parent / "trust_aimail_protocol.reg"
+        if src_reg.exists():
+            shutil.copy2(src_reg, install_dir / "trust_aimail_protocol.reg")
+    else:
+        install_dir = get_app_dir()
+
+    exe, base_args = _resolve_launch_target(install_dir, is_frozen)
+    app_ico = install_dir / "assets" / "app.ico"
+    uninst_ico = install_dir / "assets" / "uninstall.ico"
+    app_ico_str = str(app_ico) if app_ico.exists() else exe
+    uninst_ico_str = str(uninst_ico) if uninst_ico.exists() else app_ico_str
+
+    _register_protocol_cmd(_join_cmd(exe, base_args, '--open "%1"'), include_trust=True)
+
+    uninstall_cmd = _join_cmd(exe, base_args, "--uninstall")
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, UNINSTALL_REG_KEY) as key:
+        winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, APP_NAME)
+        winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, __version__)
+        winreg.SetValueEx(key, "Publisher", 0, winreg.REG_SZ, AUTHOR_NAME)
+        winreg.SetValueEx(key, "InstallLocation", 0, winreg.REG_SZ, str(install_dir))
+        winreg.SetValueEx(key, "UninstallString", 0, winreg.REG_SZ, uninstall_cmd)
+        winreg.SetValueEx(key, "DisplayIcon", 0, winreg.REG_SZ, app_ico_str)
+        winreg.SetValueEx(key, "NoModify", 0, winreg.REG_DWORD, 1)
+        winreg.SetValueEx(key, "NoRepair", 0, winreg.REG_DWORD, 1)
+        winreg.SetValueEx(key, "EstimatedSize", 0, winreg.REG_DWORD, 25000)
+
+    sm_dir = get_start_menu_dir()
+    _create_shortcut(
+        sm_dir / f"{APP_NAME}.lnk",
+        exe,
+        base_args,
+        str(install_dir),
+        "Запустити AI Mail Checker у треї",
+        app_ico_str,
+    )
+    _create_shortcut(
+        sm_dir / f"Налаштування {APP_NAME}.lnk",
+        exe,
+        f"{base_args} --settings".strip(),
+        str(install_dir),
+        "Відкрити налаштування AI Mail Checker",
+        app_ico_str,
+    )
+    _create_shortcut(
+        sm_dir / f"Видалити {APP_NAME}.lnk",
+        exe,
+        f"{base_args} --uninstall".strip(),
+        str(install_dir),
+        "Видалити AI Mail Checker для поточного користувача",
+        uninst_ico_str,
+    )
+
+    if enable_autostart:
+        set_windows_autostart(True, f'"{exe}" {base_args}'.strip())
+        cfg_file = install_dir / "config.json"
+        if cfg_file.exists():
+            try:
+                with open(cfg_file, "r", encoding="utf-8") as f:
+                    existing_cfg = json.load(f)
+                if isinstance(existing_cfg, dict):
+                    existing_cfg.setdefault("schedule", {})["autostart_windows"] = True
+                    with open(cfg_file, "w", encoding="utf-8") as f:
+                        json.dump(existing_cfg, f, ensure_ascii=False, indent=2)
+            except Exception as exc:
+                logger.warning("Failed to sync autostart_windows in config.json: %s", exc)
+
+    if not quiet:
+        msg = (
+            f"{APP_NAME} v{__version__} встановлено для поточного користувача.\n\n"
+            f"Папка: {install_dir}\n"
+            f"Ярлики додано в меню «Пуск», а видалення доступне у «Програмах та засобах» Windows."
+        )
+        ctypes.windll.user32.MessageBoxW(None, msg, APP_NAME, 0x40)
+
+    return install_dir
+
+
+def uninstall_per_user(quiet: bool = False) -> bool:
+    if not quiet:
+        ans = ctypes.windll.user32.MessageBoxW(
+            None,
+            f"Видалити {APP_NAME} для поточного користувача?\n\n"
+            "Буде вимкнено автозапуск, видалено ярлики, протокол aimail:// та пункт у «Програмах».\n"
+            "Ваші листи в Outlook (у т.ч. папка AI Digest) залишаться недоторканими.",
+            f"Видалення {APP_NAME}",
+            0x04 | 0x20,
+        )
+        if ans != 6:
+            return False
+
+    signal_running_tray_to_stop(wait_sec=2.0)
+
+    try:
+        set_windows_autostart(False)
+    except Exception:
+        pass
+
+    _delete_reg_tree(winreg.HKEY_CURRENT_USER, r"Software\Classes\aimail")
+    for office_ver in ("16.0", "15.0", "14.0"):
+        for prefix in (
+            rf"Software\Policies\Microsoft\Office\{office_ver}\Common\Security\Trusted Protocols\All Applications\aimail:",
+            rf"Software\Microsoft\Office\{office_ver}\Common\Security\Trusted Protocols\All Applications\aimail:",
+        ):
+            _delete_reg_tree(winreg.HKEY_CURRENT_USER, prefix)
+
+    sm_dir = get_start_menu_dir()
+    if sm_dir.exists():
+        shutil.rmtree(sm_dir, ignore_errors=True)
+
+    _delete_reg_tree(winreg.HKEY_CURRENT_USER, UNINSTALL_REG_KEY)
+
+    per_user_dir = get_per_user_install_dir()
+    if per_user_dir.exists():
+        subprocess.Popen(
+            ["cmd", "/c", "timeout", "/t", "2", "/nobreak", ">nul", "&", "rmdir", "/s", "/q", str(per_user_dir)],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+    if not quiet:
+        ctypes.windll.user32.MessageBoxW(
+            None,
+            f"{APP_NAME} успішно видалено для поточного користувача.",
+            APP_NAME,
+            0x40,
+        )
+    return True

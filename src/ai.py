@@ -1,0 +1,967 @@
+import ctypes
+import datetime
+import json
+import logging
+import re
+import time
+from collections import defaultdict
+from typing import Any, Dict, List, Optional, Tuple
+
+import requests
+
+from .core import (
+    RUN_MUTEX_NAME,
+    append_run_history,
+    get_seen_id_set,
+    load_config,
+    load_state,
+    mark_ids_seen,
+    register_email_link,
+    register_url_protocol,
+    save_state,
+)
+from .outlook import (
+    EmailMessage,
+    build_digest_email,
+    fetch_recent_emails,
+    save_digest_to_outlook,
+)
+
+logger = logging.getLogger(__name__)
+
+RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
+RETRY_DELAYS = (2, 5)
+REQUEST_TIMEOUT_SEC = 45
+MAX_EMAILS_PER_AI_BATCH = 20
+GEMINI_FALLBACK_MODELS = ["gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.5-flash"]
+
+GEMINI_SKIP_SUBSTRINGS = (
+    "image", "tts", "embedding", "aqa", "robotics", "computer-use",
+    "nano-banana", "transcribe", "veo", "imagen", "learnlm", "gemma",
+)
+OPENAI_SKIP_SUBSTRINGS = (
+    "audio", "realtime", "transcribe", "tts", "image", "dall-e",
+    "whisper", "embedding", "moderation", "search", "sora",
+)
+
+LANG_NAMES = {
+    "uk": "українською мовою",
+    "ru": "на русском языке",
+    "en": "in English",
+}
+
+JSON_SCHEMA_INSTRUCTIONS = """
+Поверни відповідь СТРОГО у форматі валідного JSON (без пояснень до чи після JSON) за такою структурою:
+{
+  "overall_summary": "Короткий загальний підсумок (1-2 речення) по пошті за період.",
+  "urgent": [
+    {
+      "email_index": 1,
+      "mailbox": "назва скриньки",
+      "sender": "Ім'я <email>",
+      "subject": "Тема листа",
+      "received": "ДД.ММ.РРРР ГГ:ХХ",
+      "reply_status": "Без відповіді | Є відповідь | Переслано",
+      "summary": "Короткий цілісний рекап (1-2 речення): суть листа, дедлайн і що потрібно зробити — одним абзацом без повторів."
+    }
+  ],
+  "invoices": [
+    {
+      "email_index": 2,
+      "mailbox": "назва скриньки",
+      "sender": "Постачальник / Відправник <email>",
+      "subject": "Тема листа",
+      "received": "ДД.ММ.РРРР ГГ:ХХ",
+      "reply_status": "Без відповіді | Є відповідь | Переслано",
+      "amount": "Сума та валюта (або 'не вказано')",
+      "due_date": "ДД.ММ.РРРР (або '')",
+      "summary": "Короткий рекап (1 речення): за що рахунок і що потрібно зробити."
+    }
+  ],
+  "important": [
+    {
+      "email_index": 3,
+      "mailbox": "назва скриньки",
+      "sender": "Ім'я <email>",
+      "subject": "Тема листа",
+      "received": "ДД.ММ.РРРР ГГ:ХХ",
+      "reply_status": "Без відповіді | Є відповідь | Переслано",
+      "summary": "Короткий цілісний рекап (1-2 речення): суть запиту і яка відповідь/рішення очікується."
+    }
+  ],
+  "fyi": [
+    {
+      "email_index": 4,
+      "mailbox": "назва скриньки",
+      "sender": "Ім'я",
+      "subject": "Тема листа",
+      "received": "ДД.ММ.РРРР ГГ:ХХ",
+      "summary": "Коротко суть в 1 рядок"
+    }
+  ],
+  "skipped_count": 0
+}
+Уважно перевір КОЖЕН лист у списку: НЕ пропускай у skipped_count жодного реального рахунку, акту, вимоги оплати, технічного попередження або робочого запиту від колег/керівництва.
+""".strip()
+
+
+def parse_model_id(raw_value: str) -> str:
+    text = (raw_value or "").strip()
+    if "  [" in text:
+        return text.split("  [", 1)[0].strip()
+    if " — " in text:
+        return text.split(" — ", 1)[0].strip()
+    return text
+
+
+def format_model_option(item: Dict[str, str]) -> str:
+    return f"{item['id']}  [{item['tier_label']}]"
+
+
+def _format_http_error(provider: str, resp: requests.Response) -> str:
+    code = resp.status_code
+    msg = ""
+    try:
+        err = resp.json().get("error")
+        msg = str(err.get("message") or "").strip() if isinstance(err, dict) else str(err or "").strip()
+    except Exception:
+        pass
+    if not msg:
+        msg = " ".join(resp.text.split())[:260]
+    if code == 503:
+        return f"{provider} тимчасово перевантажений (HTTP 503): {msg}"
+    if code == 429:
+        return f"{provider} — перевищено ліміт запитів (HTTP 429): {msg}"
+    if code == 402:
+        return f"{provider} — недостатньо балансу/кредитів (HTTP 402): {msg}"
+    return f"{provider} HTTP {code}: {msg}"
+
+
+def _post_with_retry(
+    provider: str,
+    url: str,
+    *,
+    headers: Optional[Dict[str, str]] = None,
+    params: Optional[Dict[str, str]] = None,
+    json_payload: Dict[str, Any],
+    timeout: int = REQUEST_TIMEOUT_SEC,
+    max_retries: int = len(RETRY_DELAYS),
+) -> requests.Response:
+    last_exc: Optional[Exception] = None
+    last_resp: Optional[requests.Response] = None
+
+    for attempt in range(max_retries + 1):
+        try:
+            resp = requests.post(url, headers=headers, params=params, json=json_payload, timeout=timeout)
+            if resp.status_code == 200:
+                return resp
+            last_resp = resp
+            if resp.status_code in RETRYABLE_STATUSES and attempt < max_retries:
+                delay = RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)]
+                logger.warning("%s HTTP %s (attempt %d/%d), retry in %ds", provider, resp.status_code, attempt + 1, max_retries + 1, delay)
+                time.sleep(delay)
+                continue
+            raise RuntimeError(_format_http_error(provider, resp))
+        except requests.RequestException as exc:
+            last_exc = exc
+            if attempt < max_retries:
+                delay = RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)]
+                logger.warning("%s network error (%s), retry in %ds", provider, exc, delay)
+                time.sleep(delay)
+                continue
+            raise RuntimeError(f"{provider} помилка мережі: {exc}") from exc
+
+    if last_resp is not None:
+        raise RuntimeError(_format_http_error(provider, last_resp))
+    raise RuntimeError(f"{provider} помилка запиту: {last_exc}")
+
+
+def _format_emails_for_prompt(emails: List[EmailMessage]) -> str:
+    blocks: List[str] = []
+    for idx, msg in enumerate(emails, start=1):
+        flags = ["Непрочитано" if msg.unread else "Прочитано"]
+        if msg.replied:
+            flags.append(f"Є відповідь ({msg.reply_time_str})" if msg.reply_time_str else "Є відповідь")
+        elif msg.forwarded:
+            flags.append(f"Переслано ({msg.reply_time_str})" if msg.reply_time_str else "Переслано")
+        else:
+            flags.append("Без відповіді")
+        if msg.importance == 2:
+            flags.append("Висока важливість")
+        if msg.flagged:
+            flags.append("З прапорцем")
+
+        to_cc = []
+        if msg.to_line:
+            to_cc.append(f"Кому: {msg.to_line}")
+        if msg.cc_line:
+            to_cc.append(f"Копія (CC): {msg.cc_line}")
+        to_cc_str = ("\n" + "\n".join(to_cc)) if to_cc else ""
+        att_str = f"\nВкладення: {', '.join(msg.attachments)}" if msg.attachments else ""
+        reply_ctx = (
+            f"\nВаша надіслана відповідь/пересилка ({msg.reply_time_str}):\n{msg.reply_snippet}"
+            if (msg.replied or msg.forwarded) and msg.reply_snippet
+            else ""
+        )
+        sender_str = (
+            f"{msg.sender_name} <{msg.sender_email}>"
+            if msg.sender_email and msg.sender_email.lower() not in msg.sender_name.lower()
+            else msg.sender_name
+        )
+        blocks.append(
+            f"=== Лист #{idx} ===\n"
+            f"Скринька: {msg.store_name}\n"
+            f"Дата: {msg.received_str}\n"
+            f"Від: {sender_str}{to_cc_str}\n"
+            f"Тема: {msg.subject}\n"
+            f"Статус: {', '.join(flags)}{att_str}\n"
+            f"Текст:\n{msg.body_snippet or '(порожній лист)'}{reply_ctx}"
+        )
+    return "\n\n".join(blocks)
+
+
+def _extract_json(raw_text: str) -> Dict[str, Any]:
+    text = (raw_text or "").strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.DOTALL)
+    if fence:
+        text = fence.group(1)
+    else:
+        start, end = text.find("{"), text.rfind("}")
+        if start != -1 and end > start:
+            text = text[start : end + 1]
+    data = json.loads(text)
+    for k, default in (("overall_summary", ""), ("urgent", []), ("invoices", []), ("important", []), ("fyi", []), ("skipped_count", 0)):
+        data.setdefault(k, default)
+    return data
+
+
+def _call_gemini(
+    api_key: str, model: str, base_url: str, system_prompt: str, user_prompt: str, expect_json: bool = True
+) -> Tuple[str, str]:
+    base = (base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+    payload: Dict[str, Any] = {
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        "generationConfig": {"temperature": 0.0},
+    }
+    if expect_json:
+        payload["generationConfig"]["responseMimeType"] = "application/json"
+
+    models_to_try = [model] + [m for m in GEMINI_FALLBACK_MODELS if m != model]
+    first_error: Optional[Exception] = None
+
+    for idx, candidate in enumerate(models_to_try):
+        url = f"{base}/models/{candidate}:generateContent"
+        try:
+            resp = _post_with_retry(
+                "Gemini API",
+                url,
+                params={"key": api_key},
+                json_payload=payload,
+                timeout=REQUEST_TIMEOUT_SEC,
+                max_retries=len(RETRY_DELAYS) if idx == 0 else 0,
+            )
+            candidates = resp.json().get("candidates") or []
+            if not candidates:
+                raise RuntimeError("Gemini API не повернув відповіді.")
+            if idx > 0:
+                logger.info("Used fallback Gemini model '%s'.", candidate)
+            text = "".join(p.get("text", "") for p in candidates[0].get("content", {}).get("parts", []))
+            return text, candidate
+        except Exception as exc:
+            if idx == 0:
+                first_error = exc
+            err_txt = str(exc)
+            should_fallback = (
+                "HTTP 503" in err_txt
+                or "HTTP 429" in err_txt
+                or "помилка мережі" in err_txt
+                or (idx > 0 and "HTTP 404" in err_txt)
+            )
+            if should_fallback and idx < len(models_to_try) - 1:
+                logger.warning("Gemini '%s' failed (%s), falling back to '%s'", candidate, err_txt[:70], models_to_try[idx + 1])
+                continue
+            raise first_error if first_error is not None else exc
+
+    raise first_error or RuntimeError("Gemini API недоступний.")
+
+
+def _call_openai_style(
+    api_key: str, model: str, base_url: str, system_prompt: str, user_prompt: str, expect_json: bool = True
+) -> str:
+    base = (base_url or "https://api.openai.com/v1").rstrip("/")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    payload: Dict[str, Any] = {
+        "model": model,
+        "temperature": 0.0,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    if expect_json and "openai.com" in base:
+        payload["response_format"] = {"type": "json_object"}
+    resp = _post_with_retry("OpenAI API", f"{base}/chat/completions", headers=headers, json_payload=payload, timeout=REQUEST_TIMEOUT_SEC)
+    choices = resp.json().get("choices") or []
+    if not choices:
+        raise RuntimeError("OpenAI API не повернув відповіді.")
+    return choices[0].get("message", {}).get("content", "")
+
+
+def _call_claude(api_key: str, model: str, base_url: str, system_prompt: str, user_prompt: str) -> str:
+    base = (base_url or "https://api.anthropic.com/v1").rstrip("/")
+    headers = {
+        "Content-Type": "application/json",
+        "x-api-key": api_key,
+        "anthropic-version": "2023-06-01",
+    }
+    payload = {
+        "model": model,
+        "max_tokens": 4096,
+        "temperature": 0.0,
+        "system": system_prompt,
+        "messages": [{"role": "user", "content": user_prompt}],
+    }
+    resp = _post_with_retry("Claude API", f"{base}/messages", headers=headers, json_payload=payload, timeout=REQUEST_TIMEOUT_SEC)
+    return "".join(b.get("text", "") for b in resp.json().get("content") or [] if b.get("type") == "text")
+
+
+def analyze_emails(
+    emails: List[EmailMessage], config: Dict[str, Any], model_override: str = ""
+) -> Tuple[Dict[str, Any], str]:
+    provider_name = config.get("provider", "gemini")
+    pcfg = config.get("providers", {}).get(provider_name, {})
+    api_key = (pcfg.get("api_key") or "").strip()
+    model = parse_model_id(model_override or pcfg.get("model") or "")
+    base_url = (pcfg.get("base_url") or "").strip()
+
+    if not emails:
+        return (
+            {"overall_summary": "Нових листів за обраний період не знайдено.", "urgent": [], "invoices": [], "important": [], "fyi": [], "skipped_count": 0},
+            model,
+        )
+
+    if provider_name != "openai_compatible" and not api_key:
+        raise ValueError(f"Не вказано API-ключ для провайдера '{provider_name}'.")
+    if not model:
+        raise ValueError(f"Не вказано модель для провайдера '{provider_name}'.")
+
+    prompt_cfg = config.get("prompt", {})
+    lang = LANG_NAMES.get(prompt_cfg.get("language", "uk"), "українською мовою")
+    custom = (prompt_cfg.get("custom_instructions") or "").strip()
+
+    system_prompt = f"Ти — персональний бізнес-асистент для аналізу електронної пошти. Відповідай {lang}.\n\n{custom}\n\n{JSON_SCHEMA_INSTRUCTIONS}"
+    user_prompt = f"Ось {len(emails)} листів із Outlook для аналізу:\n\n{_format_emails_for_prompt(emails)}"
+
+    logger.info("Sending %d emails to %s (%s)...", len(emails), provider_name, model)
+    used_model = model
+    if provider_name == "gemini":
+        raw, used_model = _call_gemini(api_key, model, base_url, system_prompt, user_prompt, expect_json=True)
+    elif provider_name in ("openai", "openai_compatible"):
+        raw = _call_openai_style(api_key, model, base_url, system_prompt, user_prompt, expect_json=True)
+    elif provider_name == "claude":
+        raw = _call_claude(api_key, model, base_url, system_prompt, user_prompt)
+    else:
+        raise ValueError(f"Невідомий провайдер: {provider_name}")
+    return _extract_json(raw), used_model
+
+
+def _classify_gemini_model(model_id: str) -> Tuple[str, str, int]:
+    low = model_id.lower()
+    if low == "gemini-flash-lite-latest":
+        return "free", "Free tier / рекомендовано (швидка)", 1
+    if low == "gemini-3.5-flash-lite":
+        return "free", "Free tier / легка", 5
+    if low == "gemini-flash-latest":
+        return "free", "Free tier / швидка", 8
+    if low == "gemini-3.5-flash":
+        return "free", "Free tier / збалансована", 10
+    if "3.1-flash-lite" in low:
+        return "free", "Free tier / легка", 14
+    if any(k in low for k in ("3.6-", "3.7-", "3.8-", "omni")):
+        return "free", "Експериментальна (можливі 503/таймаути)", 35
+    if "flash" in low and "pro" not in low:
+        return "free", "Free tier / швидка", 22
+    if "pro" in low:
+        return "paid", "Платна / Pro", 40
+    if any(k in low for k in ("gemini-4", "ultra")):
+        return "paid", "Платна / флагман", 45
+    return "paid", "Платна / інша", 50
+
+
+def fetch_available_models(config: Dict[str, Any]) -> List[Dict[str, str]]:
+    provider_name = config.get("provider", "gemini")
+    pcfg = config.get("providers", {}).get(provider_name, {})
+    api_key = (pcfg.get("api_key") or "").strip()
+    base_url = (pcfg.get("base_url") or "").strip()
+
+    if provider_name != "openai_compatible" and not api_key:
+        raise ValueError(f"Спочатку введіть API-ключ для провайдера '{provider_name}'.")
+
+    ranked: List[Tuple[int, str, Dict[str, str]]] = []
+    if provider_name == "gemini":
+        base = (base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+        resp = requests.get(f"{base}/models", params={"key": api_key, "pageSize": 200}, timeout=20)
+        if resp.status_code != 200:
+            raise RuntimeError(_format_http_error("Gemini API", resp))
+        for m in resp.json().get("models", []):
+            if "generateContent" not in m.get("supportedGenerationMethods", []):
+                continue
+            mid = str(m.get("name", "")).replace("models/", "").strip()
+            low = mid.lower()
+            if not mid or "gemini" not in low or any(s in low for s in GEMINI_SKIP_SUBSTRINGS):
+                continue
+            tier, lbl, prio = _classify_gemini_model(mid)
+            ranked.append((prio, mid, {"id": mid, "tier": tier, "tier_label": lbl}))
+
+    elif provider_name in ("openai", "openai_compatible"):
+        base = (base_url or ("https://api.openai.com/v1" if provider_name == "openai" else "http://localhost:11434/v1")).rstrip("/")
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        resp = requests.get(f"{base}/models", headers=headers, timeout=20)
+        if resp.status_code != 200:
+            raise RuntimeError(_format_http_error("OpenAI API", resp))
+        is_local = any(h in base.lower() for h in ("localhost", "127.0.0.1"))
+        for m in resp.json().get("data") or []:
+            mid = str(m.get("id") or "").strip()
+            low = mid.lower()
+            if not mid:
+                continue
+            if provider_name == "openai":
+                if not any(low.startswith(p) for p in ("gpt-", "o1", "o3", "o4", "chatgpt")) or any(s in low for s in OPENAI_SKIP_SUBSTRINGS):
+                    continue
+                is_mini = "mini" in low or "nano" in low
+                ranked.append((10 if is_mini else 30, mid, {"id": mid, "tier": "paid", "tier_label": "Платна / дешева" if is_mini else "Платна / Pro"}))
+            else:
+                ranked.append((10, mid, {"id": mid, "tier": "free" if is_local else "paid", "tier_label": "Безкоштовна (локальна)" if is_local else "API модель"}))
+
+    elif provider_name == "claude":
+        base = (base_url or "https://api.anthropic.com/v1").rstrip("/")
+        headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+        resp = requests.get(f"{base}/models", headers=headers, timeout=20)
+        if resp.status_code != 200:
+            raise RuntimeError(_format_http_error("Claude API", resp))
+        for m in resp.json().get("data") or []:
+            mid = str(m.get("id") or "").strip()
+            low = mid.lower()
+            if not mid:
+                continue
+            if "haiku" in low:
+                ranked.append((10, mid, {"id": mid, "tier": "paid", "tier_label": "Платна / дешева"}))
+            elif "sonnet" in low:
+                ranked.append((20, mid, {"id": mid, "tier": "paid", "tier_label": "Платна / збалансована"}))
+            else:
+                ranked.append((30, mid, {"id": mid, "tier": "paid", "tier_label": "Платна / Pro"}))
+    else:
+        raise ValueError(f"Невідомий провайдер: {provider_name}")
+
+    ranked.sort(key=lambda x: (x[0], x[1]))
+    return [x[2] for x in ranked]
+
+
+def test_connection(config: Dict[str, Any]) -> Tuple[bool, str]:
+    provider_name = config.get("provider", "gemini")
+    pcfg = config.get("providers", {}).get(provider_name, {})
+    api_key = (pcfg.get("api_key") or "").strip()
+    model = parse_model_id(pcfg.get("model") or "")
+    base_url = (pcfg.get("base_url") or "").strip()
+
+    if provider_name != "openai_compatible" and not api_key:
+        return False, f"Введіть API-ключ для {provider_name}."
+    if not model:
+        return False, "Вкажіть назву моделі."
+
+    try:
+        if provider_name == "gemini":
+            base = (base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+            resp = requests.post(
+                f"{base}/models/{model}:generateContent",
+                params={"key": api_key},
+                json={
+                    "contents": [{"role": "user", "parts": [{"text": "Reply with exactly: OK"}]}],
+                    "generationConfig": {"maxOutputTokens": 16, "temperature": 0.0},
+                },
+                timeout=30,
+            )
+            if resp.status_code != 200:
+                return False, _format_http_error("Gemini API", resp)
+            parts = (resp.json().get("candidates") or [{}])[0].get("content", {}).get("parts", [])
+            reply = "".join(p.get("text", "") for p in parts)
+        elif provider_name in ("openai", "openai_compatible"):
+            reply = _call_openai_style(api_key, model, base_url, "Connectivity test.", "Reply with exactly: OK", expect_json=False)
+        elif provider_name == "claude":
+            reply = _call_claude(api_key, model, base_url, "Connectivity test.", "Reply with exactly: OK")
+        else:
+            return False, f"Невідомий провайдер: {provider_name}"
+        return True, f"Успішно! Модель {model} працює (відповідь: {reply.strip()[:40]})."
+    except Exception as exc:
+        return False, str(exc)
+
+
+def build_offline_preview(emails: List[EmailMessage]) -> Dict[str, Any]:
+    urgent, invoices, important, fyi = [], [], [], []
+    invoice_kw = ("рахунок", "счет", "invoice", "інвойс", "оплат", "payment", "receipt", "billing", "акт")
+    urgent_kw = ("срочно", "терміново", "urgent", "дедлайн", "deadline", "просроч")
+
+    for idx, m in enumerate(emails, start=1):
+        reply_st = f"Є відповідь ({m.reply_time_str})" if m.replied and m.reply_time_str else ("Є відповідь" if m.replied else ("Переслано" if m.forwarded else "Без відповіді"))
+        sender_str = f"{m.sender_name} <{m.sender_email}>" if m.sender_email else m.sender_name
+        hay = f"{m.subject} {m.body_snippet[:300]}".lower()
+        snippet = (m.body_snippet.splitlines()[0] if m.body_snippet else "")[:180]
+        entry = {
+            "email_index": idx,
+            "mailbox": m.store_name,
+            "sender": sender_str,
+            "subject": m.subject,
+            "received": m.received_str,
+            "reply_status": reply_st,
+            "summary": snippet or "(без тексту)",
+        }
+        if any(k in hay for k in invoice_kw):
+            entry.update({"amount": "не вказано", "due_date": ""})
+            invoices.append(entry)
+        elif m.importance == 2 or m.flagged or any(k in hay for k in urgent_kw):
+            urgent.append(entry)
+        elif not m.replied:
+            important.append(entry)
+        else:
+            fyi.append({"email_index": idx, "mailbox": m.store_name, "sender": m.sender_name, "subject": m.subject, "received": m.received_str, "summary": snippet or "(без тексту)"})
+
+    return {
+        "overall_summary": f"ТЕСТОВИЙ РЕЖИМ (без ШІ-аналізу): зібрано {len(emails)} листів із локального Outlook.",
+        "urgent": urgent,
+        "invoices": invoices,
+        "important": important,
+        "fyi": fyi,
+        "skipped_count": 0,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Digest Check Orchestrator
+# ---------------------------------------------------------------------------
+
+def _match_email(item: Dict[str, Any], emails: List[EmailMessage]) -> Optional[EmailMessage]:
+    try:
+        idx = int(item.get("email_index"))
+        if 1 <= idx <= len(emails):
+            return emails[idx - 1]
+    except (TypeError, ValueError):
+        pass
+    subj = str(item.get("subject") or "").strip().lower()
+    if subj:
+        for m in emails:
+            if m.subject.strip().lower() == subj:
+                return m
+        for m in emails:
+            if subj in m.subject.strip().lower() or m.subject.strip().lower() in subj:
+                return m
+    return None
+
+
+def _enrich_with_links(analysis: Dict[str, Any], emails: List[EmailMessage], state: Dict[str, Any]) -> None:
+    fyi_list: List[Dict[str, Any]] = [it for it in (analysis.get("fyi") or []) if isinstance(it, dict)]
+    demoted: List[Dict[str, Any]] = []
+    seen_entry_ids = set()
+
+    for section in ("urgent", "invoices", "important"):
+        kept: List[Dict[str, Any]] = []
+        for item in analysis.get(section) or []:
+            if not isinstance(item, dict):
+                continue
+            msg = _match_email(item, emails)
+            if msg is not None:
+                if msg.entry_id in seen_entry_ids:
+                    continue
+                seen_entry_ids.add(msg.entry_id)
+                item["open_url"] = register_email_link(state, msg.entry_id, msg.store_id)
+                item["received"] = msg.received_str
+                item["mailbox"] = msg.store_name
+                if msg.replied:
+                    item["reply_status"] = f"Є відповідь ({msg.reply_time_str})" if msg.reply_time_str else "Є відповідь"
+                elif msg.forwarded:
+                    item["reply_status"] = f"Переслано ({msg.reply_time_str})" if msg.reply_time_str else "Переслано"
+                else:
+                    item["reply_status"] = "Без відповіді"
+                if msg.attachments and not item.get("attachments"):
+                    item["attachments"] = msg.attachments
+
+                if msg.replied or msg.forwarded:
+                    demoted.append(
+                        {
+                            "email_index": item.get("email_index"),
+                            "mailbox": msg.store_name,
+                            "sender": msg.sender_name or item.get("sender", ""),
+                            "subject": item.get("subject") or msg.subject,
+                            "received": msg.received_str,
+                            "reply_status": item["reply_status"],
+                            "summary": item.get("summary") or "",
+                            "open_url": item["open_url"],
+                        }
+                    )
+                    continue
+            kept.append(item)
+        analysis[section] = kept
+
+    enriched_fyi: List[Dict[str, Any]] = []
+    for item in fyi_list:
+        msg = _match_email(item, emails)
+        if msg is not None:
+            if msg.entry_id in seen_entry_ids:
+                continue
+            seen_entry_ids.add(msg.entry_id)
+            item["open_url"] = register_email_link(state, msg.entry_id, msg.store_id)
+            item["received"] = msg.received_str
+            item["mailbox"] = msg.store_name
+            if msg.replied:
+                item["reply_status"] = f"Є відповідь ({msg.reply_time_str})" if msg.reply_time_str else "Є відповідь"
+            elif msg.forwarded:
+                item["reply_status"] = f"Переслано ({msg.reply_time_str})" if msg.reply_time_str else "Переслано"
+            else:
+                item["reply_status"] = "Без відповіді"
+        enriched_fyi.append(item)
+
+    analysis["fyi"] = demoted + enriched_fyi
+
+
+def _analyze_and_enrich(
+    emails: List[EmailMessage],
+    cfg: Dict[str, Any],
+    state: Dict[str, Any],
+    offline_preview: bool,
+    model_override: str = "",
+) -> Tuple[Dict[str, Any], str]:
+    if offline_preview:
+        analysis = build_offline_preview(emails)
+        _enrich_with_links(analysis, emails, state)
+        return analysis, ""
+
+    if len(emails) <= MAX_EMAILS_PER_AI_BATCH:
+        analysis, used_model = analyze_emails(emails, cfg, model_override=model_override)
+        _enrich_with_links(analysis, emails, state)
+        return analysis, used_model
+
+    merged: Dict[str, Any] = {
+        "overall_summary": "",
+        "urgent": [],
+        "invoices": [],
+        "important": [],
+        "fyi": [],
+        "skipped_count": 0,
+    }
+    seen_urls = set()
+    seen_threads = set()
+    first_summary = ""
+    active_model = model_override
+    total_chunks = (len(emails) + MAX_EMAILS_PER_AI_BATCH - 1) // MAX_EMAILS_PER_AI_BATCH
+
+    def _norm_thread(subj: str) -> str:
+        s = (subj or "").strip().lower()
+        while True:
+            ns = re.sub(r"^(?:re|fw|fwd|відп|отв|пересл)\s*:\s*", "", s, flags=re.IGNORECASE).strip()
+            if ns == s:
+                break
+            s = ns
+        return s
+
+    for idx in range(0, len(emails), MAX_EMAILS_PER_AI_BATCH):
+        chunk = emails[idx : idx + MAX_EMAILS_PER_AI_BATCH]
+        chunk_no = idx // MAX_EMAILS_PER_AI_BATCH + 1
+        logger.info("Analyzing chunk %d/%d (%d emails)...", chunk_no, total_chunks, len(chunk))
+        part, used_model = analyze_emails(chunk, cfg, model_override=active_model)
+        if used_model:
+            active_model = used_model
+        _enrich_with_links(part, chunk, state)
+        chunk_threads = set()
+        for sec in ("urgent", "invoices", "important", "fyi"):
+            for item in part.get(sec) or []:
+                if not isinstance(item, dict):
+                    continue
+                url = str(item.get("open_url") or "")
+                tkey = _norm_thread(str(item.get("subject") or ""))
+                if url and url in seen_urls:
+                    continue
+                if tkey and tkey in seen_threads:
+                    continue
+                if url:
+                    seen_urls.add(url)
+                if tkey:
+                    chunk_threads.add(tkey)
+                merged[sec].append(item)
+        seen_threads.update(chunk_threads)
+        merged["skipped_count"] += int(part.get("skipped_count") or 0)
+        if not first_summary:
+            first_summary = str(part.get("overall_summary") or "").strip()
+
+    merged["overall_summary"] = first_summary
+    return merged, active_model
+
+
+def _has_digest_items(analysis: Dict[str, Any]) -> bool:
+    return any(analysis.get(k) for k in ("urgent", "invoices", "important", "fyi"))
+
+
+def _process_batch(
+    batch_emails: List[EmailMessage],
+    batch_stats: Dict[str, Any],
+    cfg: Dict[str, Any],
+    state: Dict[str, Any],
+    target_store_name: str,
+    mailbox_label: str,
+    offline_preview: bool,
+    model_override: str = "",
+) -> Dict[str, Any]:
+    ol_cfg = cfg.get("outlook", {})
+    lookback_hours = int(ol_cfg.get("lookback_hours", 24))
+    provider_name = cfg.get("provider", "gemini")
+
+    analysis, used_model = _analyze_and_enrich(
+        batch_emails, cfg, state, offline_preview, model_override=model_override
+    )
+    if not _has_digest_items(analysis):
+        return {
+            "delivered": False,
+            "subject": "",
+            "destination": "",
+            "used_model": used_model,
+            "urgent": 0,
+            "invoices": 0,
+            "important": 0,
+            "fyi": 0,
+        }
+
+    provider_label = "Тестовий режим (без ШІ)" if offline_preview else f"{provider_name} / {used_model}"
+    subject, html_body = build_digest_email(analysis, batch_stats, provider_label, lookback_hours, mailbox_label)
+    dest = save_digest_to_outlook(
+        subject=subject,
+        html_body=html_body,
+        target_store_name=target_store_name,
+        digest_folder_name=ol_cfg.get("digest_folder_name", "AI Digest"),
+    )
+    return {
+        "delivered": True,
+        "subject": subject,
+        "destination": dest,
+        "used_model": used_model,
+        "urgent": len(analysis.get("urgent", [])),
+        "invoices": len(analysis.get("invoices", [])),
+        "important": len(analysis.get("important", [])),
+        "fyi": len(analysis.get("fyi", [])),
+    }
+
+
+def run_check(
+    config: Optional[Dict[str, Any]] = None,
+    ignore_seen: bool = False,
+    offline_preview: bool = False,
+    skip_if_empty: bool = False,
+    trigger: str = "",
+) -> Dict[str, Any]:
+    trigger_label = (
+        trigger.strip()
+        if trigger
+        else ("Тест без ШІ" if offline_preview else ("Усі за період" if ignore_seen else "Нові листи"))
+    )
+
+    run_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, RUN_MUTEX_NAME)
+    if ctypes.windll.kernel32.GetLastError() == 183:
+        if run_mutex:
+            ctypes.windll.kernel32.CloseHandle(run_mutex)
+        return {
+            "ok": True,
+            "delivered": False,
+            "busy": True,
+            "message": "Перевірка пошти вже виконується. Зачекайте завершення поточної перевірки.",
+            "stats": {},
+        }
+
+    cfg = config if config is not None else load_config()
+    state = load_state()
+
+    try:
+        try:
+            register_url_protocol()
+        except Exception:
+            pass
+
+        ol_cfg = cfg.get("outlook", {})
+        emails, stats = fetch_recent_emails(
+            selected_stores=ol_cfg.get("selected_stores") or None,
+            lookback_hours=int(ol_cfg.get("lookback_hours", 24)),
+            max_emails_per_store=int(ol_cfg.get("max_emails_per_store", 50)),
+            only_unread=bool(ol_cfg.get("only_unread", False)),
+            skip_replied=bool(ol_cfg.get("skip_replied", False)),
+            skip_bulk=bool(ol_cfg.get("skip_bulk", True)),
+            exclude_senders=ol_cfg.get("exclude_senders") or [],
+            seen_ids=set() if ignore_seen else get_seen_id_set(state),
+        )
+
+        if not emails:
+            now_str = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
+            msg = "Нових листів немає"
+            state.update({"last_run_ts": time.time(), "last_run_str": now_str, "last_status": f"{msg} ({now_str})"})
+            append_run_history(state, "empty", trigger_label, msg)
+            save_state(state)
+            logger.info("%s (%s)", msg, trigger_label)
+            return {"ok": True, "delivered": False, "message": msg, "stats": stats}
+
+        deliveries: List[Dict[str, Any]] = []
+        by_store: Dict[str, List[EmailMessage]] = defaultdict(list)
+        for m in emails:
+            by_store[m.store_name].append(m)
+        stats["per_store_counts"] = {sname: len(by_store.get(sname, [])) for sname in (stats.get("store_names") or [])}
+
+        if ol_cfg.get("digest_scope", "combined") == "per_mailbox" and emails:
+            active_model = ""
+            for store_name in stats.get("store_names") or list(by_store.keys()):
+                store_emails = by_store.get(store_name, [])
+                if not store_emails:
+                    continue
+                per_stats = {
+                    "stores_checked": 1,
+                    "store_names": [store_name],
+                    "collected": len(store_emails),
+                    "skipped_bulk": 0,
+                    "skipped_sender": 0,
+                }
+                res_batch = _process_batch(
+                    store_emails, per_stats, cfg, state, store_name, store_name, offline_preview, model_override=active_model
+                )
+                if res_batch.get("used_model"):
+                    active_model = res_batch["used_model"]
+                deliveries.append(res_batch)
+        elif len(by_store) > 1:
+            lookback_hours = int(ol_cfg.get("lookback_hours", 24))
+            provider_name = cfg.get("provider", "gemini")
+            merged: Dict[str, Any] = {
+                "overall_summary": "",
+                "urgent": [],
+                "invoices": [],
+                "important": [],
+                "fyi": [],
+                "skipped_count": 0,
+            }
+            summaries: List[str] = []
+            active_model = ""
+
+            for store_name in stats.get("store_names") or list(by_store.keys()):
+                store_emails = by_store.get(store_name, [])
+                if not store_emails:
+                    continue
+                part, used_model = _analyze_and_enrich(
+                    store_emails, cfg, state, offline_preview, model_override=active_model
+                )
+                if used_model:
+                    active_model = used_model
+                for key in ("urgent", "invoices", "important", "fyi"):
+                    for item in part.get(key) or []:
+                        if isinstance(item, dict):
+                            item["mailbox"] = store_name
+                            merged[key].append(item)
+                merged["skipped_count"] += int(part.get("skipped_count") or 0)
+                s_txt = str(part.get("overall_summary") or "").strip()
+                if s_txt:
+                    summaries.append(f"{store_name}: {s_txt}")
+
+            merged["overall_summary"] = " ".join(summaries)
+            if _has_digest_items(merged):
+                provider_label = "Тестовий режим (без ШІ)" if offline_preview else f"{provider_name} / {active_model}"
+                subject, html_body = build_digest_email(merged, stats, provider_label, lookback_hours, "")
+                dest = save_digest_to_outlook(
+                    subject=subject,
+                    html_body=html_body,
+                    target_store_name=ol_cfg.get("target_store", ""),
+                    digest_folder_name=ol_cfg.get("digest_folder_name", "AI Digest"),
+                )
+                deliveries.append(
+                    {
+                        "delivered": True,
+                        "subject": subject,
+                        "destination": dest,
+                        "used_model": active_model,
+                        "urgent": len(merged["urgent"]),
+                        "invoices": len(merged["invoices"]),
+                        "important": len(merged["important"]),
+                        "fyi": len(merged["fyi"]),
+                    }
+                )
+            else:
+                deliveries.append(
+                    {
+                        "delivered": False,
+                        "subject": "",
+                        "destination": "",
+                        "used_model": active_model,
+                        "urgent": 0,
+                        "invoices": 0,
+                        "important": 0,
+                        "fyi": 0,
+                    }
+                )
+        else:
+            deliveries.append(_process_batch(emails, stats, cfg, state, ol_cfg.get("target_store", ""), "", offline_preview))
+
+        if not offline_preview:
+            mark_ids_seen(state, [m.entry_id for m in emails])
+
+        delivered_list = [d for d in deliveries if d.get("delivered")]
+        now_str = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
+
+        if not delivered_list:
+            msg = f"Важливих листів немає (перевірено {len(emails)}, усе відсіяно — дайджест не створювався)"
+            state.update({"last_run_ts": time.time(), "last_run_str": now_str, "last_status": f"{msg} ({now_str})"})
+            append_run_history(state, "empty", trigger_label, f"Перевірено {len(emails)} — усе відсіяно (лист не створено)", details=msg)
+            save_state(state)
+            logger.info("%s (%s)", msg, trigger_label)
+            return {
+                "ok": True,
+                "delivered": False,
+                "subject": "",
+                "destination": "",
+                "message": msg,
+                "stats": stats,
+            }
+
+        total_urgent = sum(d["urgent"] for d in delivered_list)
+        total_invoices = sum(d["invoices"] for d in delivered_list)
+        total_important = sum(d["important"] for d in delivered_list)
+        total_fyi = sum(d["fyi"] for d in delivered_list)
+        dest_summary = "; ".join(d["destination"] for d in delivered_list)
+        full_status = (
+            f"OK ({now_str}): {len(emails)} листів -> термінових {total_urgent}, "
+            f"важливих {total_important}, рахунків {total_invoices} -> {dest_summary}"
+        )
+        short_hist = f"{len(emails)} лист. → терм. {total_urgent}, важл. {total_important}, рах. {total_invoices}, до від. {total_fyi}"
+        state.update({"last_run_ts": time.time(), "last_run_str": now_str, "last_status": full_status})
+        append_run_history(state, "ok", trigger_label, short_hist, details=full_status)
+        save_state(state)
+        logger.info(full_status)
+        return {
+            "ok": True,
+            "delivered": True,
+            "subject": delivered_list[0]["subject"],
+            "destination": dest_summary,
+            "message": full_status,
+            "stats": stats,
+        }
+    except Exception as exc:
+        now_str = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
+        err_short = " ".join(str(exc).split())
+        try:
+            st_err = load_state()
+            st_err.update(
+                {
+                    "last_run_ts": time.time(),
+                    "last_run_str": now_str,
+                    "last_status": f"Помилка ({now_str}): {err_short[:140]}",
+                }
+            )
+            append_run_history(st_err, "error", trigger_label, err_short[:200], details=str(exc))
+            save_state(st_err)
+        except Exception:
+            pass
+        raise
+    finally:
+        if run_mutex:
+            ctypes.windll.kernel32.CloseHandle(run_mutex)

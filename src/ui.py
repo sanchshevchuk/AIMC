@@ -1,0 +1,2271 @@
+import copy
+import ctypes
+import datetime
+import logging
+import os
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import messagebox, scrolledtext, ttk
+from typing import Any, Callable, Dict, List, Optional, Tuple
+import webbrowser
+
+import pystray
+from PIL import Image, ImageDraw, ImageTk
+
+from . import APP_NAME, AUTHOR_NAME, __version__
+from .ai import (
+    fetch_available_models,
+    format_model_option,
+    parse_model_id,
+    run_check,
+    test_connection,
+)
+from .core import (
+    DEFAULT_PROMPT,
+    STOP_EVENT_NAME,
+    apply_trust_aimail_protocol,
+    get_app_dir,
+    get_asset_path,
+    get_log_dir,
+    is_aimail_protocol_trusted,
+    load_config,
+    load_state,
+    register_url_protocol,
+    remove_trust_aimail_protocol,
+    save_config,
+    save_state,
+    set_windows_autostart,
+    sync_installed_version_meta,
+)
+from .outlook import (
+    get_unread_digest_status,
+    is_outlook_running,
+    list_stores,
+    open_digest_folder_in_outlook,
+)
+from .updater import UpdateInfo, check_for_updates, download_and_launch_update
+
+logger = logging.getLogger(__name__)
+
+PROVIDER_LABELS = [
+    ("gemini", "Gemini (Google AI Studio)"),
+    ("openai", "OpenAI (ChatGPT API)"),
+    ("claude", "Claude (Anthropic API)"),
+    ("openai_compatible", "OpenAI-compatible / Локальна Ollama"),
+]
+LABEL_TO_KEY = {lbl: key for key, lbl in PROVIDER_LABELS}
+KEY_TO_LABEL = {key: lbl for key, lbl in PROVIDER_LABELS}
+
+MODEL_HINTS = {
+    "gemini": "Напр.: gemini-3.5-flash-lite, gemini-3.5-flash, gemini-3.1-flash-lite",
+    "openai": "Напр.: gpt-4.1-mini, gpt-4o-mini, gpt-5-mini",
+    "claude": "Напр.: claude-haiku-4-5, claude-sonnet-4-6",
+    "openai_compatible": "Напр.: qwen2.5:7b, llama3.1:8b (Ollama: http://localhost:11434/v1)",
+}
+
+# ---------------------------------------------------------------------------
+# Design Tokens (Shared with Outlook Digest & assets/logo.png)
+# ---------------------------------------------------------------------------
+
+UI_FONT = "Segoe UI"
+BG_CANVAS = "#F1F5F9"
+BG_SIDEBAR = "#EBF0F6"
+BG_SIDEBAR_HOVER = "#E0E8F2"
+BG_CARD = "#FFFFFF"
+BG_SUBTLE = "#F8FAFC"
+BORDER = "#D8E1EC"
+BORDER_INPUT = "#CBD5E1"
+
+BRAND_NAVY = "#0F2942"
+BRAND_NAVY_HOVER = "#173B5E"
+BRAND_NAVY_ACTIVE = "#0A1D30"
+BRAND_ACCENT = "#0284C7"
+
+INK_PRIMARY = "#0F172A"
+INK_BODY = "#334155"
+INK_MUTED = "#64748B"
+
+SEM_OK = "#0F766E"
+SEM_OK_BG = "#F0FDF9"
+SEM_ERR = "#DC2626"
+SEM_ERR_BG = "#FEF2F2"
+SEM_INFO = "#0369A1"
+
+MAIN_WINDOW_TITLE = f"{APP_NAME} v{__version__}"
+
+
+def _enable_dpi_awareness() -> None:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def _focus_existing_window() -> bool:
+    try:
+        hwnd = ctypes.windll.user32.FindWindowW(None, MAIN_WINDOW_TITLE)
+        if hwnd:
+            ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            ctypes.windll.user32.SetForegroundWindow(hwnd)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Reusable Fluent-Inspired Tkinter Widgets
+# ---------------------------------------------------------------------------
+
+class _FlatButton(tk.Frame):
+    """Crisp 1px-bordered flat button with hover and disabled states."""
+
+    _THEMES = {
+        "primary": {
+            "bg": BRAND_NAVY,
+            "hover": BRAND_NAVY_HOVER,
+            "active": BRAND_NAVY_ACTIVE,
+            "fg": "#FFFFFF",
+            "border": BRAND_NAVY,
+            "disabled_bg": "#94A3B8",
+            "disabled_fg": "#F8FAFC",
+            "disabled_border": "#94A3B8",
+            "bold": True,
+        },
+        "secondary": {
+            "bg": BG_CARD,
+            "hover": "#F1F5F9",
+            "active": "#E2E8F0",
+            "fg": INK_PRIMARY,
+            "border": BORDER_INPUT,
+            "disabled_bg": "#F1F5F9",
+            "disabled_fg": "#94A3B8",
+            "disabled_border": BORDER,
+            "bold": False,
+        },
+        "subtle": {
+            "bg": BG_SUBTLE,
+            "hover": "#EBF0F6",
+            "active": "#DCE5F0",
+            "fg": INK_BODY,
+            "border": BORDER,
+            "disabled_bg": "#F8FAFC",
+            "disabled_fg": "#94A3B8",
+            "disabled_border": BORDER,
+            "bold": False,
+        },
+    }
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        text: str,
+        command: Callable[[], None],
+        variant: str = "secondary",
+        padx: int = 14,
+        pady: int = 7,
+        font_size: int = 9,
+        bold: Optional[bool] = None,
+    ) -> None:
+        self._palette = self._THEMES.get(variant, self._THEMES["secondary"])
+        self._enabled = True
+        super().__init__(parent, bg=self._palette["border"], padx=1, pady=1, bd=0, highlightthickness=0)
+
+        is_bold = self._palette["bold"] if bold is None else bold
+        weight = "bold" if is_bold else "normal"
+        self._btn = tk.Button(
+            self,
+            text=text,
+            command=command,
+            font=(UI_FONT, font_size, weight),
+            bg=self._palette["bg"],
+            fg=self._palette["fg"],
+            activebackground=self._palette["active"],
+            activeforeground=self._palette["fg"],
+            disabledforeground=self._palette["disabled_fg"],
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            padx=padx,
+            pady=pady,
+            cursor="hand2",
+        )
+        self._btn.pack(fill="both", expand=True)
+        self._btn.bind("<Enter>", self._on_enter)
+        self._btn.bind("<Leave>", self._on_leave)
+
+    def _on_enter(self, _event: Any = None) -> None:
+        if self._enabled:
+            self._btn.configure(bg=self._palette["hover"])
+
+    def _on_leave(self, _event: Any = None) -> None:
+        if self._enabled:
+            self._btn.configure(bg=self._palette["bg"])
+
+    def set_state(self, state: str) -> None:
+        self._enabled = state != "disabled"
+        if self._enabled:
+            super().configure(bg=self._palette["border"])
+            self._btn.configure(state="normal", bg=self._palette["bg"], cursor="hand2")
+        else:
+            super().configure(bg=self._palette["disabled_border"])
+            self._btn.configure(state="disabled", bg=self._palette["disabled_bg"], cursor="arrow")
+
+    def configure(self, cnf: Optional[Dict[str, Any]] = None, **kw: Any) -> Any:
+        state = kw.pop("state", None)
+        if state is not None:
+            self.set_state(str(state))
+        if "text" in kw:
+            self._btn.configure(text=kw.pop("text"))
+        if cnf or kw:
+            return super().configure(cnf, **kw)
+        return None
+
+    config = configure
+
+
+def _make_card(
+    parent: tk.Misc,
+    title: str = "",
+    subtitle: str = "",
+    pad: Tuple[int, int] = (13, 10),
+    header_right: Optional[Callable[[tk.Frame], None]] = None,
+) -> Tuple[tk.Frame, tk.Frame]:
+    outer = tk.Frame(parent, bg=BORDER, padx=1, pady=1, bd=0, highlightthickness=0)
+    inner = tk.Frame(outer, bg=BG_CARD, padx=pad[0], pady=pad[1], bd=0, highlightthickness=0)
+    inner.pack(fill="both", expand=True)
+
+    if title or subtitle or header_right:
+        hdr = tk.Frame(inner, bg=BG_CARD)
+        hdr.pack(fill="x", pady=(0, 7))
+        left = tk.Frame(hdr, bg=BG_CARD)
+        left.pack(side="left", fill="x", expand=True)
+        if title:
+            tk.Label(
+                left,
+                text=title,
+                font=(UI_FONT, 10, "bold"),
+                bg=BG_CARD,
+                fg=INK_PRIMARY,
+                anchor="w",
+            ).pack(anchor="w")
+        if subtitle:
+            tk.Label(
+                left,
+                text=subtitle,
+                font=(UI_FONT, 8),
+                bg=BG_CARD,
+                fg=INK_MUTED,
+                anchor="w",
+            ).pack(anchor="w", pady=(1, 0))
+        if header_right is not None:
+            right = tk.Frame(hdr, bg=BG_CARD)
+            right.pack(side="right")
+            header_right(right)
+
+    body = tk.Frame(inner, bg=BG_CARD)
+    body.pack(fill="both", expand=True)
+    return outer, body
+
+
+def _make_page_header(parent: tk.Misc, title: str, subtitle: str) -> tk.Frame:
+    hdr = tk.Frame(parent, bg=BG_CANVAS)
+    tk.Label(
+        hdr,
+        text=title,
+        font=(UI_FONT, 13, "bold"),
+        bg=BG_CANVAS,
+        fg=INK_PRIMARY,
+        anchor="w",
+    ).pack(anchor="w")
+    tk.Label(
+        hdr,
+        text=subtitle,
+        font=(UI_FONT, 8),
+        bg=BG_CANVAS,
+        fg=INK_MUTED,
+        anchor="w",
+    ).pack(anchor="w", pady=(1, 0))
+    return hdr
+
+
+class _ScrollablePage(tk.Frame):
+    """Vertical scroll container for pages with dynamic or tall content."""
+
+    def __init__(self, parent: tk.Misc, bg: str = BG_CANVAS) -> None:
+        super().__init__(parent, bg=bg, bd=0, highlightthickness=0)
+        self.canvas = tk.Canvas(self, bg=bg, bd=0, highlightthickness=0)
+        self.vsb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.content = tk.Frame(self.canvas, bg=bg, padx=16, pady=12)
+
+        self._win_id = self.canvas.create_window((0, 0), window=self.content, anchor="nw")
+        self.canvas.configure(yscrollcommand=self.vsb.set)
+
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.vsb.pack(side="right", fill="y")
+
+        self.content.bind("<Configure>", self._on_content_configure)
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+        self.canvas.bind("<Enter>", self._bind_wheel)
+        self.canvas.bind("<Leave>", self._unbind_wheel)
+
+    def _on_content_configure(self, _event: Any = None) -> None:
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+    def _on_canvas_configure(self, event: Any) -> None:
+        self.canvas.itemconfigure(self._win_id, width=event.width)
+
+    def _on_mousewheel(self, event: Any) -> None:
+        if self.content.winfo_reqheight() > self.canvas.winfo_height():
+            self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+    def _bind_wheel(self, _event: Any = None) -> None:
+        self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
+
+    def _unbind_wheel(self, _event: Any = None) -> None:
+        self.canvas.unbind_all("<MouseWheel>")
+
+
+# ---------------------------------------------------------------------------
+# Settings & Control Center GUI
+# ---------------------------------------------------------------------------
+
+class SettingsWindow:
+    def __init__(self) -> None:
+        _enable_dpi_awareness()
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AIMailChecker.App")
+        except Exception:
+            pass
+
+        self.cfg: Dict[str, Any] = load_config()
+        self.root = tk.Tk()
+        self.root.title(MAIN_WINDOW_TITLE)
+        self.root.configure(bg=BG_CANVAS)
+
+        # Set window & taskbar icons BEFORE any update_idletasks() so Windows never caches the default Tk feather
+        self._icon_photos: List[ImageTk.PhotoImage] = []
+        self._sidebar_logo: Optional[ImageTk.PhotoImage] = None
+        ico_path = get_asset_path("app.ico")
+        if ico_path.exists():
+            try:
+                self.root.iconbitmap(default=str(ico_path))
+            except Exception:
+                pass
+        logo_path = get_asset_path("logo.png")
+        if logo_path.exists():
+            try:
+                logo_im = Image.open(logo_path).convert("RGBA")
+                self._icon_photos = [
+                    ImageTk.PhotoImage(logo_im.resize((sz, sz), Image.Resampling.LANCZOS))
+                    for sz in (16, 32, 48, 64)
+                ]
+                self.root.iconphoto(True, *self._icon_photos)
+                self._sidebar_logo = ImageTk.PhotoImage(logo_im.resize((36, 36), Image.Resampling.LANCZOS))
+            except Exception:
+                pass
+
+        self._dpi_scale = self._detect_dpi_scale()
+        self._set_initial_geometry(self._s(920), self._s(645))
+        self.root.minsize(self._s(820), self._s(560))
+        if ico_path.exists():
+            self._apply_win32_taskbar_icon(ico_path)
+
+        self.store_vars: Dict[str, tk.BooleanVar] = {}
+        self._loaded_models: List[Dict[str, str]] = []
+        self._current_provider = self.cfg.get("provider", "gemini")
+        self._nav_items: Dict[str, Tuple[tk.Frame, tk.Frame, tk.Label]] = {}
+        self._pages: Dict[str, tk.Frame] = {}
+        self._active_page: str = ""
+        self._available_update: Optional[UpdateInfo] = None
+
+        self._configure_styles()
+        self._build_ui()
+        try:
+            register_url_protocol()
+            sync_installed_version_meta()
+        except Exception:
+            pass
+        self._load_stores_async()
+
+        cur_pcfg = self.cfg.get("providers", {}).get(self._current_provider, {})
+        if cur_pcfg.get("api_key") or self._current_provider == "openai_compatible":
+            self._load_models_async()
+        if self.cfg.get("updates", {}).get("auto_check", True):
+            self._check_updates_async(silent=True)
+
+    def _apply_win32_taskbar_icon(self, ico_path: Any) -> None:
+        """Explicitly set Win32 WM_SETICON (small & big) on the top-level HWND."""
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            if not hwnd:
+                return
+            IMAGE_ICON = 1
+            LR_LOADFROMFILE = 0x0010
+            WM_SETICON = 0x0080
+            h_big = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, 48, 48, LR_LOADFROMFILE)
+            h_small = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+            if h_big:
+                user32.SendMessageW(hwnd, WM_SETICON, 1, h_big)
+            if h_small:
+                user32.SendMessageW(hwnd, WM_SETICON, 0, h_small)
+        except Exception:
+            pass
+
+    def _detect_dpi_scale(self) -> float:
+        try:
+            scale = float(self.root.winfo_fpixels("1i")) / 96.0
+            return max(1.0, min(2.5, scale))
+        except Exception:
+            return 1.0
+
+    def _s(self, px: int) -> int:
+        return int(round(px * self._dpi_scale))
+
+    def _set_initial_geometry(self, width: int, height: int) -> None:
+        self.root.update_idletasks()
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        w = min(width, max(720, sw - 60))
+        h = min(height, max(500, sh - 80))
+        x = max(16, (sw - w) // 2)
+        y = max(16, (sh - h) // 2)
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+
+    def _configure_styles(self) -> None:
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+
+        style.configure(
+            "TEntry",
+            font=(UI_FONT, 9),
+            fieldbackground=BG_CARD,
+            foreground=INK_PRIMARY,
+            bordercolor=BORDER_INPUT,
+            lightcolor=BORDER_INPUT,
+            darkcolor=BORDER_INPUT,
+            insertcolor=INK_PRIMARY,
+            padding=(8, 5),
+        )
+        style.map(
+            "TEntry",
+            bordercolor=[("focus", BRAND_ACCENT)],
+            lightcolor=[("focus", BRAND_ACCENT)],
+            darkcolor=[("focus", BRAND_ACCENT)],
+        )
+
+        style.configure(
+            "TCombobox",
+            font=(UI_FONT, 9),
+            fieldbackground=BG_CARD,
+            background=BG_SUBTLE,
+            foreground=INK_PRIMARY,
+            arrowcolor=INK_BODY,
+            bordercolor=BORDER_INPUT,
+            lightcolor=BORDER_INPUT,
+            darkcolor=BORDER_INPUT,
+            padding=(8, 5),
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", BG_CARD)],
+            foreground=[("readonly", INK_PRIMARY)],
+            bordercolor=[("focus", BRAND_ACCENT)],
+            lightcolor=[("focus", BRAND_ACCENT)],
+            darkcolor=[("focus", BRAND_ACCENT)],
+        )
+        self.root.option_add("*TCombobox*Listbox.font", (UI_FONT, 9))
+        self.root.option_add("*TCombobox*Listbox.background", BG_CARD)
+        self.root.option_add("*TCombobox*Listbox.foreground", INK_PRIMARY)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", "#E0F2FE")
+        self.root.option_add("*TCombobox*Listbox.selectForeground", BRAND_NAVY)
+
+        for widget_cls in ("Card.TCheckbutton", "Card.TRadiobutton"):
+            style.configure(
+                widget_cls,
+                font=(UI_FONT, 9),
+                background=BG_CARD,
+                foreground=INK_PRIMARY,
+                indicatorbackground=BG_CARD,
+                indicatorforeground=BRAND_NAVY,
+                focuscolor=BG_CARD,
+                padding=(2, 3),
+            )
+            style.map(
+                widget_cls,
+                background=[("active", BG_CARD)],
+                indicatorbackground=[("selected", BRAND_NAVY), ("active", "#E0F2FE")],
+                indicatorforeground=[("selected", "#FFFFFF")],
+            )
+
+        style.configure(
+            "Modern.Treeview",
+            font=(UI_FONT, 9),
+            background=BG_CARD,
+            fieldbackground=BG_CARD,
+            foreground=INK_BODY,
+            borderwidth=0,
+            relief="flat",
+            rowheight=self._s(25),
+        )
+        style.map(
+            "Modern.Treeview",
+            background=[("selected", "#E0F2FE")],
+            foreground=[("selected", BRAND_NAVY)],
+        )
+        style.configure(
+            "Modern.Treeview.Heading",
+            font=(UI_FONT, 9, "bold"),
+            background="#F4F7FA",
+            foreground="#475569",
+            bordercolor=BORDER,
+            borderwidth=0,
+            relief="flat",
+            padding=(10, 7),
+        )
+        style.map(
+            "Modern.Treeview.Heading",
+            background=[("active", "#EBF0F6")],
+        )
+
+        style.configure(
+            "Modern.Horizontal.TProgressbar",
+            troughcolor="#E2E8F0",
+            background=BRAND_ACCENT,
+            bordercolor="#E2E8F0",
+            lightcolor=BRAND_ACCENT,
+            darkcolor=BRAND_ACCENT,
+            thickness=6,
+        )
+        style.configure(
+            "Vertical.TScrollbar",
+            troughcolor=BG_CANVAS,
+            background="#CBD5E1",
+            bordercolor=BG_CANVAS,
+            arrowcolor=INK_MUTED,
+            gripcount=0,
+        )
+        style.map("Vertical.TScrollbar", background=[("active", "#94A3B8")])
+
+    def _build_ui(self) -> None:
+        # Persistent bottom footer bar (packed first with side="bottom" so it is never clipped)
+        footer = tk.Frame(self.root, bg=BG_CARD, padx=14, pady=9)
+        footer.pack(side="bottom", fill="x")
+        tk.Frame(self.root, bg=BORDER, height=1).pack(side="bottom", fill="x")
+
+        status_group = tk.Frame(footer, bg=BG_CARD)
+        status_group.pack(side="left", fill="x", expand=True)
+
+        self._status_dot = tk.Label(status_group, text="●", font=(UI_FONT, 9), bg=BG_CARD, fg=SEM_OK)
+        self._status_dot.pack(side="left", padx=(0, 6))
+
+        self.status_var = tk.StringVar(value="Готово до роботи.")
+        tk.Label(
+            status_group,
+            textvariable=self.status_var,
+            font=(UI_FONT, 9),
+            bg=BG_CARD,
+            fg=INK_BODY,
+            anchor="w",
+        ).pack(side="left")
+
+        self.progress = ttk.Progressbar(
+            status_group,
+            mode="indeterminate",
+            length=120,
+            style="Modern.Horizontal.TProgressbar",
+        )
+
+        btn_group = tk.Frame(footer, bg=BG_CARD)
+        btn_group.pack(side="right")
+
+        _FlatButton(
+            btn_group,
+            text="Зберегти налаштування",
+            command=self._save_all,
+            variant="primary",
+            padx=16,
+            pady=6,
+        ).pack(side="left", padx=(0, 8))
+        _FlatButton(
+            btn_group,
+            text="Закрити",
+            command=self.root.destroy,
+            variant="secondary",
+            padx=14,
+            pady=6,
+        ).pack(side="left")
+
+        # Main split container: left Fluent nav rail + right content stage
+        main_shell = tk.Frame(self.root, bg=BG_CANVAS)
+        main_shell.pack(side="top", fill="both", expand=True)
+
+        # Left navigation rail
+        sidebar = tk.Frame(main_shell, bg=BG_SIDEBAR, width=self._s(198))
+        sidebar.pack(side="left", fill="y")
+        sidebar.pack_propagate(False)
+
+        # Brand lockup
+        brand = tk.Frame(sidebar, bg=BG_SIDEBAR, padx=13, pady=12)
+        brand.pack(fill="x")
+        if self._sidebar_logo is not None:
+            tk.Label(brand, image=self._sidebar_logo, bg=BG_SIDEBAR).pack(side="left", padx=(0, 10))
+        brand_txt = tk.Frame(brand, bg=BG_SIDEBAR)
+        brand_txt.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            brand_txt,
+            text=APP_NAME,
+            font=(UI_FONT, 11, "bold"),
+            bg=BG_SIDEBAR,
+            fg=BRAND_NAVY,
+            anchor="w",
+        ).pack(anchor="w")
+        tk.Label(
+            brand_txt,
+            text="Classic Outlook",
+            font=(UI_FONT, 8),
+            bg=BG_SIDEBAR,
+            fg=INK_MUTED,
+            anchor="w",
+        ).pack(anchor="w")
+
+        tk.Frame(sidebar, bg=BORDER, height=1).pack(fill="x", padx=14, pady=(0, 10))
+
+        # Navigation items
+        nav_container = tk.Frame(sidebar, bg=BG_SIDEBAR, padx=10)
+        nav_container.pack(fill="x")
+
+        nav_defs = [
+            ("home", "Головна"),
+            ("ai", "ШІ-провайдер"),
+            ("outlook", "Outlook і Скриньки"),
+            ("schedule", "Розклад і Автозапуск"),
+            ("prompt", "Критерії (Промпт)"),
+        ]
+        for key, label in nav_defs:
+            self._add_nav_item(nav_container, key, label)
+
+        # Sidebar bottom meta
+        sb_footer = tk.Frame(sidebar, bg=BG_SIDEBAR, padx=14, pady=12)
+        sb_footer.pack(side="bottom", fill="x")
+        tk.Frame(sb_footer, bg=BORDER, height=1).pack(fill="x", pady=(0, 8))
+        self.btn_check_update = _FlatButton(
+            sb_footer,
+            text="Перевірити оновлення",
+            command=lambda: self._check_updates_async(silent=False),
+            variant="subtle",
+            padx=8,
+            pady=4,
+            font_size=8,
+        )
+        self.btn_check_update.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            sb_footer,
+            text=f"Версія {__version__}",
+            font=(UI_FONT, 8, "bold"),
+            bg=BG_SIDEBAR,
+            fg=INK_BODY,
+            anchor="w",
+        ).pack(anchor="w")
+        tk.Label(
+            sb_footer,
+            text=AUTHOR_NAME,
+            font=(UI_FONT, 8),
+            bg=BG_SIDEBAR,
+            fg=INK_MUTED,
+            anchor="w",
+        ).pack(anchor="w", pady=(1, 0))
+
+        # Crisp 1px vertical divider
+        tk.Frame(main_shell, bg=BORDER, width=1).pack(side="left", fill="y")
+
+        # Content stage
+        self.content_stage = tk.Frame(main_shell, bg=BG_CANVAS)
+        self.content_stage.pack(side="left", fill="both", expand=True)
+
+        self._pages["home"] = tk.Frame(self.content_stage, bg=BG_CANVAS, padx=16, pady=12)
+        self._pages["ai"] = _ScrollablePage(self.content_stage, bg=BG_CANVAS)
+        self._pages["outlook"] = _ScrollablePage(self.content_stage, bg=BG_CANVAS)
+        self._pages["schedule"] = _ScrollablePage(self.content_stage, bg=BG_CANVAS)
+        self._pages["prompt"] = tk.Frame(self.content_stage, bg=BG_CANVAS, padx=16, pady=12)
+
+        self._build_home_tab(self._pages["home"])
+        self._build_ai_tab(self._pages["ai"].content)
+        self._build_outlook_tab(self._pages["outlook"].content)
+        self._build_schedule_tab(self._pages["schedule"].content)
+        self._build_prompt_tab(self._pages["prompt"])
+
+        self._select_page("home")
+        self._refresh_home_summary()
+
+    def _add_nav_item(self, parent: tk.Frame, key: str, label: str) -> None:
+        row = tk.Frame(parent, bg=BG_SIDEBAR, cursor="hand2")
+        row.pack(fill="x", pady=2)
+
+        indicator = tk.Frame(row, bg=BG_SIDEBAR, width=3)
+        indicator.pack(side="left", fill="y", pady=4)
+
+        lbl = tk.Label(
+            row,
+            text=label,
+            font=(UI_FONT, 9),
+            bg=BG_SIDEBAR,
+            fg=INK_BODY,
+            anchor="w",
+            padx=10,
+            pady=7,
+            cursor="hand2",
+        )
+        lbl.pack(side="left", fill="x", expand=True)
+
+        def _click(_e: Any = None) -> None:
+            self._select_page(key)
+
+        def _enter(_e: Any = None) -> None:
+            if self._active_page != key:
+                row.configure(bg=BG_SIDEBAR_HOVER)
+                indicator.configure(bg=BG_SIDEBAR_HOVER)
+                lbl.configure(bg=BG_SIDEBAR_HOVER, fg=INK_PRIMARY)
+
+        def _leave(_e: Any = None) -> None:
+            if self._active_page != key:
+                row.configure(bg=BG_SIDEBAR)
+                indicator.configure(bg=BG_SIDEBAR)
+                lbl.configure(bg=BG_SIDEBAR, fg=INK_BODY)
+
+        for widget in (row, indicator, lbl):
+            widget.bind("<Button-1>", _click)
+            widget.bind("<Enter>", _enter)
+            widget.bind("<Leave>", _leave)
+
+        self._nav_items[key] = (row, indicator, lbl)
+
+    def _select_page(self, key: str) -> None:
+        if key == self._active_page:
+            return
+        for page_key, page_frame in self._pages.items():
+            page_frame.pack_forget()
+            row, ind, lbl = self._nav_items[page_key]
+            if page_key == key:
+                row.configure(bg=BG_CARD)
+                ind.configure(bg=BRAND_ACCENT)
+                lbl.configure(bg=BG_CARD, fg=BRAND_NAVY, font=(UI_FONT, 9, "bold"))
+            else:
+                row.configure(bg=BG_SIDEBAR)
+                ind.configure(bg=BG_SIDEBAR)
+                lbl.configure(bg=BG_SIDEBAR, fg=INK_BODY, font=(UI_FONT, 9, "normal"))
+
+        self._active_page = key
+        self._pages[key].pack(fill="both", expand=True)
+
+    def _set_status(self, text: str, kind: str = "ok") -> None:
+        dot_color = {"ok": SEM_OK, "busy": BRAND_ACCENT, "error": SEM_ERR}.get(kind, INK_MUTED)
+        self._status_dot.configure(fg=dot_color)
+        self.status_var.set(text)
+
+    # -----------------------------------------------------------------------
+    # Page 1: Home / Dashboard
+    # -----------------------------------------------------------------------
+
+    def _build_home_tab(self, f: tk.Frame) -> None:
+        _make_page_header(
+            f,
+            "Панель керування",
+            "Миттєва перевірка пошти, поточна конфігурація та історія запусків",
+        ).pack(fill="x", pady=(0, 10))
+
+        # Hidden update banner (shown dynamically when a newer GitHub Release exists)
+        self.update_banner = tk.Frame(f, bg=BRAND_ACCENT, padx=1, pady=1)
+        ub_inner = tk.Frame(self.update_banner, bg="#EFF6FF", padx=12, pady=8)
+        ub_inner.pack(fill="both", expand=True)
+        ub_left = tk.Frame(ub_inner, bg="#EFF6FF")
+        ub_left.pack(side="left", fill="x", expand=True)
+        self.update_title_var = tk.StringVar()
+        tk.Label(
+            ub_left,
+            textvariable=self.update_title_var,
+            font=(UI_FONT, 9, "bold"),
+            bg="#EFF6FF",
+            fg=BRAND_NAVY,
+            anchor="w",
+        ).pack(anchor="w")
+        self.update_sub_var = tk.StringVar(value="Налаштування, API-ключ та скриньки залишаться без змін.")
+        tk.Label(
+            ub_left,
+            textvariable=self.update_sub_var,
+            font=(UI_FONT, 8),
+            bg="#EFF6FF",
+            fg=INK_BODY,
+            anchor="w",
+        ).pack(anchor="w")
+        ub_right = tk.Frame(ub_inner, bg="#EFF6FF")
+        ub_right.pack(side="right", padx=(10, 0))
+        self.btn_install_update = _FlatButton(
+            ub_right,
+            text="Оновити зараз",
+            command=self._install_update_async,
+            variant="primary",
+            padx=12,
+            pady=5,
+            font_size=8,
+        )
+        self.btn_install_update.pack(side="left", padx=(0, 6))
+        _FlatButton(
+            ub_right,
+            text="Що нового",
+            command=self._open_release_notes,
+            variant="secondary",
+            padx=10,
+            pady=5,
+            font_size=8,
+        ).pack(side="left")
+
+        # Action card
+        act_card, act_body = _make_card(f, title="Перевірка пошти", pad=(13, 10))
+        self._home_act_card = act_card
+        act_card.pack(fill="x", pady=(0, 9))
+
+        primary_grid = tk.Frame(act_body, bg=BG_CARD)
+        primary_grid.pack(fill="x")
+        primary_grid.columnconfigure(0, weight=1, uniform="act")
+        primary_grid.columnconfigure(1, weight=1, uniform="act")
+
+        self.btn_run_new = _FlatButton(
+            primary_grid,
+            text="Перевірити останні (нові)",
+            command=lambda: self._run_now_async(offline_preview=False, ignore_seen=False),
+            variant="primary",
+            padx=14,
+            pady=8,
+            font_size=9,
+        )
+        self.btn_run_new.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+
+        self.btn_run_all = _FlatButton(
+            primary_grid,
+            text="Перевірити всі за період",
+            command=lambda: self._run_now_async(offline_preview=False, ignore_seen=True),
+            variant="secondary",
+            padx=14,
+            pady=8,
+            font_size=9,
+            bold=True,
+        )
+        self.btn_run_all.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+
+        tk.Label(
+            primary_grid,
+            text="Лише нові листи, які ще не аналізувались",
+            font=(UI_FONT, 8),
+            bg=BG_CARD,
+            fg=INK_MUTED,
+            anchor="w",
+            wraplength=self._s(260),
+            justify="left",
+        ).grid(row=1, column=0, sticky="w", pady=(3, 0), padx=(2, 6))
+        tk.Label(
+            primary_grid,
+            text="Повторний аналіз усіх листів у вікні перевірки",
+            font=(UI_FONT, 8),
+            bg=BG_CARD,
+            fg=INK_MUTED,
+            anchor="w",
+            wraplength=self._s(260),
+            justify="left",
+        ).grid(row=1, column=1, sticky="w", pady=(3, 0), padx=(8, 0))
+
+        tk.Frame(act_body, bg="#EDF2F7", height=1).pack(fill="x", pady=(9, 8))
+
+        quick_row = tk.Frame(act_body, bg=BG_CARD)
+        quick_row.pack(fill="x")
+
+        self.btn_open_digest = _FlatButton(
+            quick_row,
+            text="Відкрити AI Digest в Outlook",
+            command=self._open_digest_async,
+            variant="subtle",
+            padx=10,
+            pady=4,
+        )
+        self.btn_open_digest.pack(side="left", padx=(0, 6))
+
+        self.btn_preview = _FlatButton(
+            quick_row,
+            text="Тест без ШІ (прев'ю)",
+            command=lambda: self._run_now_async(offline_preview=True, ignore_seen=True),
+            variant="subtle",
+            padx=10,
+            pady=4,
+        )
+        self.btn_preview.pack(side="left", padx=(0, 6))
+
+        _FlatButton(
+            quick_row,
+            text="Відкрити логи",
+            command=lambda: os.startfile(str(get_log_dir())),
+            variant="subtle",
+            padx=10,
+            pady=4,
+        ).pack(side="left")
+
+        # 3-tile configuration summary strip
+        tiles_row = tk.Frame(f, bg=BG_CANVAS)
+        tiles_row.pack(fill="x", pady=(0, 9))
+        tiles_row.columnconfigure(0, weight=1, uniform="tile")
+        tiles_row.columnconfigure(1, weight=1, uniform="tile")
+        tiles_row.columnconfigure(2, weight=1, uniform="tile")
+
+        self.tile_ai_var = tk.StringVar()
+        self.tile_ai_sub_var = tk.StringVar()
+        self.tile_ol_var = tk.StringVar()
+        self.tile_ol_sub_var = tk.StringVar()
+        self.tile_sc_var = tk.StringVar()
+        self.tile_sc_sub_var = tk.StringVar()
+
+        for col_idx, (eyebrow, main_var, sub_var, pad_r) in enumerate(
+            [
+                ("ШІ-МОДЕЛЬ", self.tile_ai_var, self.tile_ai_sub_var, (0, 5)),
+                ("СКРИНЬКИ ТА ПЕРІОД", self.tile_ol_var, self.tile_ol_sub_var, (3, 3)),
+                ("АВТО-РОЗКЛАД", self.tile_sc_var, self.tile_sc_sub_var, (5, 0)),
+            ]
+        ):
+            t_outer, t_body = _make_card(tiles_row, pad=(10, 8))
+            t_outer.grid(row=0, column=col_idx, sticky="nsew", padx=pad_r)
+            tk.Label(
+                t_body,
+                text=eyebrow,
+                font=(UI_FONT, 7, "bold"),
+                bg=BG_CARD,
+                fg=INK_MUTED,
+                anchor="w",
+            ).pack(anchor="w")
+            tk.Label(
+                t_body,
+                textvariable=main_var,
+                font=(UI_FONT, 9, "bold"),
+                bg=BG_CARD,
+                fg=INK_PRIMARY,
+                anchor="w",
+                wraplength=self._s(190),
+                justify="left",
+            ).pack(anchor="w", pady=(2, 0))
+            tk.Label(
+                t_body,
+                textvariable=sub_var,
+                font=(UI_FONT, 8),
+                bg=BG_CARD,
+                fg=INK_MUTED,
+                anchor="w",
+                wraplength=self._s(190),
+                justify="left",
+            ).pack(anchor="w", pady=(1, 0))
+
+        # Run history card
+        hist_card, hist_body = _make_card(
+            f,
+            title="Останні перевірки",
+            subtitle="Подвійний клік по рядку — повний опис результату",
+            pad=(12, 10),
+        )
+        hist_card.pack(fill="both", expand=True)
+        hist_body.columnconfigure(0, weight=1)
+        hist_body.rowconfigure(0, weight=1)
+
+        cols = ("time", "trigger", "status", "message")
+        self.history_tree = ttk.Treeview(
+            hist_body,
+            columns=cols,
+            show="headings",
+            height=6,
+            selectmode="browse",
+            style="Modern.Treeview",
+        )
+        self.history_tree.heading("time", text="Час", anchor="w")
+        self.history_tree.heading("trigger", text="Режим", anchor="w")
+        self.history_tree.heading("status", text="Статус", anchor="center")
+        self.history_tree.heading("message", text="Результат", anchor="w")
+        self.history_tree.column("time", width=self._s(88), minwidth=self._s(78), stretch=False, anchor="w")
+        self.history_tree.column("trigger", width=self._s(108), minwidth=self._s(88), stretch=False, anchor="w")
+        self.history_tree.column("status", width=self._s(82), minwidth=self._s(70), stretch=False, anchor="center")
+        self.history_tree.column("message", width=self._s(340), minwidth=self._s(180), stretch=True, anchor="w")
+
+        self.history_tree.tag_configure("ok_even", foreground=SEM_OK, background=BG_CARD)
+        self.history_tree.tag_configure("ok_odd", foreground=SEM_OK, background="#FAFBFD")
+        self.history_tree.tag_configure("empty_even", foreground=INK_MUTED, background=BG_CARD)
+        self.history_tree.tag_configure("empty_odd", foreground=INK_MUTED, background="#FAFBFD")
+        self.history_tree.tag_configure("error_even", foreground=SEM_ERR, background=SEM_ERR_BG)
+        self.history_tree.tag_configure("error_odd", foreground=SEM_ERR, background=SEM_ERR_BG)
+
+        vsb = ttk.Scrollbar(hist_body, orient="vertical", command=self.history_tree.yview)
+        self.history_tree.configure(yscrollcommand=vsb.set)
+        self.history_tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+
+        self.history_tree.bind("<Double-1>", self._show_history_details)
+        self._history_items: List[Dict[str, Any]] = []
+        self._schedule_history_poll()
+
+    def _schedule_history_poll(self) -> None:
+        try:
+            if self.root.winfo_exists():
+                self.root.after(8000, self._poll_history_tick)
+        except Exception:
+            pass
+
+    def _poll_history_tick(self) -> None:
+        try:
+            if not self.root.winfo_exists():
+                return
+            self._refresh_history_table()
+        except Exception:
+            pass
+        self._schedule_history_poll()
+
+    def _refresh_history_table(self) -> None:
+        st = load_state()
+        history = [h for h in (st.get("history") or []) if isinstance(h, dict)]
+        if not history and st.get("last_status"):
+            raw_last = str(st.get("last_status") or "")
+            st_kind = "error" if raw_last.lower().startswith("помилка") else ("ok" if raw_last.startswith("OK") else "empty")
+            history = [
+                {
+                    "time": str(st.get("last_run_str") or "")[:16],
+                    "trigger": "Остання",
+                    "status": st_kind,
+                    "message": raw_last,
+                    "details": raw_last,
+                }
+            ]
+
+        self._history_items = history
+        for iid in self.history_tree.get_children():
+            self.history_tree.delete(iid)
+
+        status_labels = {"ok": "OK", "empty": "Без нових", "error": "Помилка"}
+        for idx, item in enumerate(history):
+            st_code = str(item.get("status") or "empty")
+            kind = st_code if st_code in ("ok", "empty", "error") else "empty"
+            parity = "even" if idx % 2 == 0 else "odd"
+            self.history_tree.insert(
+                "",
+                "end",
+                iid=str(idx),
+                values=(
+                    str(item.get("time") or ""),
+                    str(item.get("trigger") or ""),
+                    status_labels.get(kind, kind),
+                    str(item.get("message") or ""),
+                ),
+                tags=(f"{kind}_{parity}",),
+            )
+
+    def _show_history_details(self, _event: Any = None) -> None:
+        sel = self.history_tree.selection()
+        if not sel:
+            return
+        try:
+            item = self._history_items[int(sel[0])]
+        except (ValueError, IndexError):
+            return
+        title = f"{item.get('time', '')} — {item.get('trigger', '')}"
+        body = str(item.get("details") or item.get("message") or "")
+        is_err = item.get("status") == "error"
+        (messagebox.showerror if is_err else messagebox.showinfo)(title, body)
+
+    def _refresh_home_summary(self) -> None:
+        cfg = self.cfg
+        prov = cfg.get("provider", "gemini")
+        model = parse_model_id(cfg.get("providers", {}).get(prov, {}).get("model", ""))
+        ol = cfg.get("outlook", {})
+        stores = ol.get("selected_stores") or []
+        stores_txt = f"Обрано: {len(stores)}" if stores else "Усі активні скриньки"
+        hours = ol.get("lookback_hours", 24)
+        folder = ol.get("digest_folder_name", "AI Digest")
+        sc = cfg.get("schedule", {})
+        times = ", ".join(sc.get("times") or []) or "вимкнено"
+        on_start = "Старт при відкритті Outlook" if sc.get("check_on_outlook_start", True) else "Лише за розкладом / вручну"
+
+        self.tile_ai_var.set(model or "(не обрано)")
+        self.tile_ai_sub_var.set(f"Провайдер: {prov}")
+        self.tile_ol_var.set(stores_txt)
+        self.tile_ol_sub_var.set(f"{hours} год. → папка «{folder}»")
+        self.tile_sc_var.set(times)
+        self.tile_sc_sub_var.set(on_start)
+        self._refresh_history_table()
+
+    def _open_digest_async(self) -> None:
+        ol = self.cfg.get("outlook", {})
+
+        def worker() -> None:
+            try:
+                opened = open_digest_folder_in_outlook(
+                    digest_folder_name=ol.get("digest_folder_name", "AI Digest"),
+                    target_store_name=ol.get("target_store", ""),
+                    digest_scope=ol.get("digest_scope", "combined"),
+                    selected_stores=ol.get("selected_stores") or None,
+                )
+                if not opened:
+                    self.root.after(
+                        0,
+                        lambda: messagebox.showinfo(
+                            APP_NAME, "Папку AI Digest ще не створено. Спочатку запустіть перевірку пошти."
+                        ),
+                    )
+            except Exception as exc:
+                self.root.after(0, lambda e=str(exc): messagebox.showerror(APP_NAME, f"Не вдалося відкрити Outlook: {e}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # -----------------------------------------------------------------------
+    # Page 2: AI Provider
+    # -----------------------------------------------------------------------
+
+    def _build_ai_tab(self, f: tk.Frame) -> None:
+        _make_page_header(
+            f,
+            "ШІ-провайдер",
+            "Налаштування постачальника, вибір моделі та перевірка API-з'єднання",
+        ).pack(fill="x", pady=(0, 14))
+
+        # Card 1: Provider & Model
+        c1, b1 = _make_card(f, title="Провайдер і модель", pad=(16, 14))
+        c1.pack(fill="x", pady=(0, 12))
+        b1.columnconfigure(1, weight=1)
+
+        tk.Label(b1, text="Провайдер ШІ", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+            row=0, column=0, sticky="w", pady=6
+        )
+        self.provider_var = tk.StringVar(
+            value=KEY_TO_LABEL.get(self._current_provider, PROVIDER_LABELS[0][1])
+        )
+        combo = ttk.Combobox(
+            b1,
+            textvariable=self.provider_var,
+            values=[lbl for _, lbl in PROVIDER_LABELS],
+            state="readonly",
+        )
+        combo.grid(row=0, column=1, sticky="ew", pady=6, padx=(12, 0))
+        combo.bind("<<ComboboxSelected>>", self._on_provider_changed)
+
+        tk.Label(b1, text="Модель", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+            row=1, column=0, sticky="w", pady=6
+        )
+        model_row = tk.Frame(b1, bg=BG_CARD)
+        model_row.grid(row=1, column=1, sticky="ew", pady=6, padx=(12, 0))
+        model_row.columnconfigure(0, weight=1)
+
+        self.model_var = tk.StringVar()
+        self.model_combo = ttk.Combobox(model_row, textvariable=self.model_var)
+        self.model_combo.grid(row=0, column=0, sticky="ew")
+        self.model_combo.bind("<<ComboboxSelected>>", self._on_model_selected)
+
+        self.btn_refresh_models = _FlatButton(
+            model_row,
+            text="Оновити список",
+            command=self._load_models_async,
+            variant="subtle",
+            padx=12,
+            pady=5,
+        )
+        self.btn_refresh_models.grid(row=0, column=1, padx=(8, 0))
+
+        tier_row = tk.Frame(b1, bg=BG_CARD)
+        tier_row.grid(row=2, column=1, sticky="w", padx=(12, 0), pady=(2, 2))
+        tk.Label(tier_row, text="Фільтр:", font=(UI_FONT, 8), bg=BG_CARD, fg=INK_MUTED).pack(
+            side="left", padx=(0, 8)
+        )
+        self.model_tier_var = tk.StringVar(value="all")
+        for val, lbl in (("all", "Усі"), ("free", "Free tier / локальні"), ("paid", "Платні / Pro")):
+            ttk.Radiobutton(
+                tier_row,
+                text=lbl,
+                variable=self.model_tier_var,
+                value=val,
+                command=self._apply_model_filter,
+                style="Card.TRadiobutton",
+            ).pack(side="left", padx=(0, 12))
+
+        self.model_hint_var = tk.StringVar()
+        tk.Label(
+            b1,
+            textvariable=self.model_hint_var,
+            font=(UI_FONT, 8),
+            bg=BG_CARD,
+            fg=INK_MUTED,
+            wraplength=460,
+            justify="left",
+            anchor="w",
+        ).grid(row=3, column=1, sticky="w", padx=(12, 0), pady=(2, 0))
+
+        # Card 2: Credentials & Connection Test
+        c2, b2 = _make_card(f, title="Автентифікація та підключення", pad=(16, 14))
+        c2.pack(fill="x")
+        b2.columnconfigure(1, weight=1)
+
+        tk.Label(b2, text="API-ключ", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+            row=0, column=0, sticky="w", pady=6
+        )
+        key_frame = tk.Frame(b2, bg=BG_CARD)
+        key_frame.grid(row=0, column=1, sticky="ew", pady=6, padx=(12, 0))
+        key_frame.columnconfigure(0, weight=1)
+
+        self.api_key_var = tk.StringVar()
+        self.api_key_entry = ttk.Entry(key_frame, textvariable=self.api_key_var, show="*")
+        self.api_key_entry.grid(row=0, column=0, sticky="ew")
+
+        self.show_key_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            key_frame,
+            text="Показати",
+            variable=self.show_key_var,
+            command=lambda: self.api_key_entry.configure(show="" if self.show_key_var.get() else "*"),
+            style="Card.TCheckbutton",
+        ).grid(row=0, column=1, padx=(10, 0))
+
+        tk.Label(b2, text="Base URL", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+            row=1, column=0, sticky="w", pady=6
+        )
+        self.base_url_var = tk.StringVar()
+        ttk.Entry(b2, textvariable=self.base_url_var).grid(row=1, column=1, sticky="ew", pady=6, padx=(12, 0))
+
+        test_frame = tk.Frame(b2, bg=BG_CARD)
+        test_frame.grid(row=2, column=1, sticky="w", padx=(12, 0), pady=(12, 4))
+        self.btn_test_ai = _FlatButton(
+            test_frame,
+            text="Перевірити підключення до ШІ",
+            command=self._test_ai_async,
+            variant="secondary",
+            padx=14,
+            pady=6,
+            bold=True,
+        )
+        self.btn_test_ai.pack(side="left")
+
+        self.ai_test_lbl = tk.Label(
+            b2,
+            text="",
+            font=(UI_FONT, 9),
+            bg=BG_CARD,
+            fg=SEM_INFO,
+            wraplength=460,
+            justify="left",
+            anchor="w",
+        )
+        self.ai_test_lbl.grid(row=3, column=1, sticky="w", padx=(12, 0), pady=(4, 0))
+
+        self._load_provider_fields(self._current_provider)
+
+    def _on_model_selected(self, _event: Any = None) -> None:
+        clean_id = parse_model_id(self.model_var.get())
+        if clean_id:
+            self.model_var.set(clean_id)
+
+    def _apply_model_filter(self) -> None:
+        tier = self.model_tier_var.get()
+        filtered = self._loaded_models if tier == "all" else [m for m in self._loaded_models if m.get("tier") == tier]
+        self.model_combo["values"] = [format_model_option(m) for m in filtered]
+
+    def _load_models_async(self) -> None:
+        try:
+            cfg = self._collect_config()
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, str(exc))
+            return
+        self.btn_refresh_models.configure(state="disabled")
+        self.model_hint_var.set("Завантаження актуального списку моделей з API...")
+
+        def worker() -> None:
+            try:
+                models = fetch_available_models(cfg)
+                self.root.after(0, lambda: self._on_models_loaded(models, None))
+            except Exception as exc:
+                self.root.after(0, lambda err=str(exc): self._on_models_loaded([], err))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_models_loaded(self, models: List[Dict[str, str]], err: Any) -> None:
+        self.btn_refresh_models.configure(state="normal")
+        if err:
+            self.model_hint_var.set(f"Не вдалося завантажити моделі: {err}")
+            return
+        self._loaded_models = models
+        self._apply_model_filter()
+        free_cnt = sum(1 for m in models if m.get("tier") == "free")
+        paid_cnt = sum(1 for m in models if m.get("tier") == "paid")
+        self.model_hint_var.set(
+            f"Завантажено {len(models)} моделей (Free tier / локальних: {free_cnt}, платних / Pro: {paid_cnt})."
+        )
+
+    def _save_provider_fields_to_mem(self, pkey: str) -> None:
+        p = self.cfg.setdefault("providers", {}).setdefault(pkey, {})
+        p["model"] = parse_model_id(self.model_var.get())
+        p["api_key"] = self.api_key_var.get().strip()
+        p["base_url"] = self.base_url_var.get().strip()
+
+    def _load_provider_fields(self, pkey: str) -> None:
+        p = self.cfg.get("providers", {}).get(pkey, {})
+        self.model_var.set(parse_model_id(p.get("model", "")))
+        self.api_key_var.set(p.get("api_key", ""))
+        self.base_url_var.set(p.get("base_url", ""))
+        self._loaded_models = []
+        self.model_combo["values"] = []
+        self.model_tier_var.set("all")
+        self.model_hint_var.set(MODEL_HINTS.get(pkey, ""))
+
+    def _on_provider_changed(self, _event: Any = None) -> None:
+        self._save_provider_fields_to_mem(self._current_provider)
+        new_key = LABEL_TO_KEY.get(self.provider_var.get(), "gemini")
+        self._current_provider = new_key
+        self.cfg["provider"] = new_key
+        self._load_provider_fields(new_key)
+
+    # -----------------------------------------------------------------------
+    # Page 3: Outlook & Mailboxes
+    # -----------------------------------------------------------------------
+
+    def _build_outlook_tab(self, f: tk.Frame) -> None:
+        ol_cfg = self.cfg.get("outlook", {})
+
+        _make_page_header(
+            f,
+            "Outlook і Скриньки",
+            "Вибір поштових скриньок, формат дайджесту, фільтри та довірений протокол aimail://",
+        ).pack(fill="x", pady=(0, 14))
+
+        # Card 1: Mailboxes
+        c1, self.stores_frame = _make_card(
+            f,
+            title="Скриньки Outlook для перевірки",
+            subtitle="Якщо нічого не позначено — перевіряються всі активні скриньки",
+            pad=(16, 12),
+            header_right=lambda r: _FlatButton(
+                r,
+                text="Оновити з Outlook",
+                command=self._load_stores_async,
+                variant="subtle",
+                padx=10,
+                pady=4,
+            ).pack(),
+        )
+        c1.pack(fill="x", pady=(0, 12))
+        tk.Label(
+            self.stores_frame,
+            text="Завантаження списку скриньок...",
+            font=(UI_FONT, 9),
+            bg=BG_CARD,
+            fg=INK_MUTED,
+        ).pack(anchor="w")
+
+        # Card 2: Digest Destination & Scope
+        c2, b2 = _make_card(f, title="Формат і папка дайджесту", pad=(16, 14))
+        c2.pack(fill="x", pady=(0, 12))
+        b2.columnconfigure(1, weight=1)
+
+        tk.Label(b2, text="Формат звіту", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+            row=0, column=0, sticky="w", pady=5
+        )
+        self.scope_var = tk.StringVar(value=ol_cfg.get("digest_scope", "combined"))
+        scope_frame = tk.Frame(b2, bg=BG_CARD)
+        scope_frame.grid(row=0, column=1, sticky="w", pady=5, padx=(12, 0))
+        ttk.Radiobutton(
+            scope_frame,
+            text="Один спільний (рекомендовано)",
+            variable=self.scope_var,
+            value="combined",
+            style="Card.TRadiobutton",
+        ).pack(side="left", padx=(0, 14))
+        ttk.Radiobutton(
+            scope_frame,
+            text="Окремий у кожній скриньці",
+            variable=self.scope_var,
+            value="per_mailbox",
+            style="Card.TRadiobutton",
+        ).pack(side="left")
+
+        tk.Label(b2, text="Скринька / Папка", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+            row=1, column=0, sticky="w", pady=6
+        )
+        dest_frame = tk.Frame(b2, bg=BG_CARD)
+        dest_frame.grid(row=1, column=1, sticky="ew", pady=6, padx=(12, 0))
+        dest_frame.columnconfigure(0, weight=1)
+        self.target_store_var = tk.StringVar(value=ol_cfg.get("target_store", ""))
+        self.target_store_combo = ttk.Combobox(dest_frame, textvariable=self.target_store_var)
+        self.target_store_combo.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self.digest_folder_var = tk.StringVar(value=ol_cfg.get("digest_folder_name", "AI Digest"))
+        ttk.Entry(dest_frame, textvariable=self.digest_folder_var, width=18).grid(row=0, column=1)
+
+        # Card 3: Depth & Filters
+        c3, b3 = _make_card(f, title="Глибина та фільтри листів", pad=(16, 14))
+        c3.pack(fill="x", pady=(0, 12))
+        b3.columnconfigure(1, weight=1)
+
+        lim_frame = tk.Frame(b3, bg=BG_CARD)
+        lim_frame.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        tk.Label(lim_frame, text="Глибина (годин):", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).pack(side="left")
+        self.lookback_var = tk.StringVar(value=str(ol_cfg.get("lookback_hours", 24)))
+        ttk.Entry(lim_frame, textvariable=self.lookback_var, width=7).pack(side="left", padx=(8, 20))
+        tk.Label(lim_frame, text="Макс. листів зі скриньки:", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).pack(
+            side="left"
+        )
+        self.max_emails_var = tk.StringVar(value=str(ol_cfg.get("max_emails_per_store", 50)))
+        ttk.Entry(lim_frame, textvariable=self.max_emails_var, width=7).pack(side="left", padx=(8, 0))
+
+        self.only_unread_var = tk.BooleanVar(value=bool(ol_cfg.get("only_unread", False)))
+        self.skip_replied_var = tk.BooleanVar(value=bool(ol_cfg.get("skip_replied", False)))
+        self.skip_bulk_var = tk.BooleanVar(value=bool(ol_cfg.get("skip_bulk", True)))
+
+        chk_frame = tk.Frame(b3, bg=BG_CARD)
+        chk_frame.grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        ttk.Checkbutton(
+            chk_frame, text="Лише непрочитані", variable=self.only_unread_var, style="Card.TCheckbutton"
+        ).pack(side="left", padx=(0, 16))
+        ttk.Checkbutton(
+            chk_frame, text="Пропускати листи з відповіддю", variable=self.skip_replied_var, style="Card.TCheckbutton"
+        ).pack(side="left", padx=(0, 16))
+        ttk.Checkbutton(
+            chk_frame, text="Відсіювати розсилки", variable=self.skip_bulk_var, style="Card.TCheckbutton"
+        ).pack(side="left")
+
+        tk.Label(b3, text="Ігнорувати відправників", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+            row=2, column=0, sticky="w", pady=4
+        )
+        self.exclude_senders_var = tk.StringVar(value=", ".join(ol_cfg.get("exclude_senders", [])))
+        ttk.Entry(b3, textvariable=self.exclude_senders_var).grid(row=2, column=1, sticky="ew", pady=4, padx=(12, 0))
+
+        # Card 4: Protocol trust
+        c4, b4 = _make_card(
+            f,
+            title="Довірений протокол aimail://",
+            subtitle="Вимикає вікно підтвердження безпеки Outlook при кліку «Відкрити →» (потрібен 1 перезапуск Outlook)",
+            pad=(16, 12),
+        )
+        c4.pack(fill="x")
+
+        trust_row = tk.Frame(b4, bg=BG_CARD)
+        trust_row.pack(fill="x")
+        _FlatButton(
+            trust_row,
+            text="Задіяти trust_aimail_protocol",
+            command=self._apply_trust_protocol,
+            variant="secondary",
+            padx=12,
+            pady=5,
+            bold=True,
+        ).pack(side="left")
+        _FlatButton(
+            trust_row,
+            text="Видалити",
+            command=self._remove_trust_protocol,
+            variant="subtle",
+            padx=12,
+            pady=5,
+        ).pack(side="left", padx=(8, 0))
+        self.trust_status_lbl = tk.Label(
+            trust_row,
+            text="",
+            font=(UI_FONT, 8, "bold"),
+            padx=10,
+            pady=4,
+        )
+        self.trust_status_lbl.pack(side="right")
+        self._refresh_trust_status()
+
+    def _refresh_trust_status(self) -> None:
+        if is_aimail_protocol_trusted():
+            self.trust_status_lbl.configure(text="Активовано", bg=SEM_OK_BG, fg=SEM_OK)
+        else:
+            self.trust_status_lbl.configure(text="Не активовано", bg="#F1F5F9", fg=INK_MUTED)
+
+    def _apply_trust_protocol(self) -> None:
+        ok, msg = apply_trust_aimail_protocol()
+        self._refresh_trust_status()
+        (messagebox.showinfo if ok else messagebox.showerror)(APP_NAME, msg)
+
+    def _remove_trust_protocol(self) -> None:
+        ok, msg = remove_trust_aimail_protocol()
+        self._refresh_trust_status()
+        (messagebox.showinfo if ok else messagebox.showerror)(APP_NAME, msg)
+
+    # -----------------------------------------------------------------------
+    # Page 4: Schedule & Autostart
+    # -----------------------------------------------------------------------
+
+    def _build_schedule_tab(self, f: tk.Frame) -> None:
+        sc = self.cfg.get("schedule", {})
+
+        _make_page_header(
+            f,
+            "Розклад і Автозапуск",
+            "Керування фоновим монітором у треї Windows та часом щоденних дайджестів",
+        ).pack(fill="x", pady=(0, 14))
+
+        c1, b1 = _make_card(f, title="Автоматична перевірка", pad=(16, 14))
+        c1.pack(fill="x", pady=(0, 12))
+        b1.columnconfigure(1, weight=1)
+
+        self.on_start_var = tk.BooleanVar(value=bool(sc.get("check_on_outlook_start", True)))
+        ttk.Checkbutton(
+            b1,
+            text="Запускати перевірку автоматично при відкритті Outlook",
+            variable=self.on_start_var,
+            style="Card.TCheckbutton",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+
+        tk.Label(b1, text="Затримка після старту Outlook (сек)", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+            row=1, column=0, sticky="w", pady=6
+        )
+        self.delay_var = tk.StringVar(value=str(sc.get("outlook_start_delay_sec", 45)))
+        ttk.Entry(b1, textvariable=self.delay_var, width=10).grid(row=1, column=1, sticky="w", pady=6, padx=(12, 0))
+
+        tk.Label(b1, text="Розклад перевірок (ГГ:ХХ через кому)", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+            row=2, column=0, sticky="w", pady=6
+        )
+        self.times_var = tk.StringVar(value=", ".join(sc.get("times", ["09:00", "17:00"])))
+        ttk.Entry(b1, textvariable=self.times_var).grid(row=2, column=1, sticky="ew", pady=6, padx=(12, 0))
+
+        tk.Label(b1, text="Мін. інтервал між перевірками (хв)", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+            row=3, column=0, sticky="w", pady=6
+        )
+        self.min_interval_var = tk.StringVar(value=str(sc.get("min_interval_minutes", 30)))
+        ttk.Entry(b1, textvariable=self.min_interval_var, width=10).grid(
+            row=3, column=1, sticky="w", pady=6, padx=(12, 0)
+        )
+
+        c2, b2 = _make_card(f, title="Система Windows та оновлення", pad=(16, 14))
+        c2.pack(fill="x")
+
+        self.autostart_var = tk.BooleanVar(value=bool(sc.get("autostart_windows", True)))
+        ttk.Checkbutton(
+            b2,
+            text="Запускати AI Mail Checker автоматично разом із Windows (у системному треї)",
+            variable=self.autostart_var,
+            style="Card.TCheckbutton",
+        ).pack(anchor="w")
+        tk.Label(
+            b2,
+            text="Програма працює тихо в треї й відстежує запуск Classic Outlook без зайвого навантаження.",
+            font=(UI_FONT, 8),
+            bg=BG_CARD,
+            fg=INK_MUTED,
+            anchor="w",
+        ).pack(anchor="w", pady=(3, 10), padx=(22, 0))
+
+        upd_cfg = self.cfg.get("updates", {})
+        self.auto_update_var = tk.BooleanVar(value=bool(upd_cfg.get("auto_check", True)))
+        ttk.Checkbutton(
+            b2,
+            text="Автоматично перевіряти оновлення (GitHub Releases)",
+            variable=self.auto_update_var,
+            style="Card.TCheckbutton",
+        ).pack(anchor="w")
+        tk.Label(
+            b2,
+            text="При виході нової версії покаже сповіщення та дозволить оновитись у 1 клік без втрати налаштувань.",
+            font=(UI_FONT, 8),
+            bg=BG_CARD,
+            fg=INK_MUTED,
+            anchor="w",
+        ).pack(anchor="w", pady=(3, 0), padx=(22, 0))
+
+    # -----------------------------------------------------------------------
+    # Page 5: Prompt & Criteria
+    # -----------------------------------------------------------------------
+
+    def _build_prompt_tab(self, f: tk.Frame) -> None:
+        pr = self.cfg.get("prompt", {})
+
+        _make_page_header(
+            f,
+            "Критерії аналізу (Промпт)",
+            "Мова дайджесту та правила відбору термінових листів, рахунків і спаму",
+        ).pack(fill="x", pady=(0, 14))
+
+        c1, b1 = _make_card(f, pad=(16, 14))
+        c1.pack(fill="both", expand=True)
+        b1.columnconfigure(0, weight=1)
+        b1.rowconfigure(2, weight=1)
+
+        top = tk.Frame(b1, bg=BG_CARD)
+        top.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        tk.Label(top, text="Мова дайджесту:", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).pack(side="left")
+        self.lang_var = tk.StringVar(value=pr.get("language", "uk"))
+        ttk.Combobox(
+            top, textvariable=self.lang_var, values=["uk", "ru", "en"], state="readonly", width=8
+        ).pack(side="left", padx=(8, 0))
+
+        _FlatButton(
+            top,
+            text="Стандартний промпт",
+            command=self._reset_prompt,
+            variant="subtle",
+            padx=12,
+            pady=4,
+        ).pack(side="right")
+
+        tk.Label(
+            b1,
+            text="Інструкції для ШІ (що вважати терміновим, що виділяти в рахунки, що ігнорувати):",
+            font=(UI_FONT, 8),
+            bg=BG_CARD,
+            fg=INK_MUTED,
+            anchor="w",
+        ).grid(row=1, column=0, sticky="w", pady=(0, 6))
+
+        txt_border = tk.Frame(b1, bg=BORDER_INPUT, padx=1, pady=1)
+        txt_border.grid(row=2, column=0, sticky="nsew")
+        self.prompt_text = scrolledtext.ScrolledText(
+            txt_border,
+            wrap="word",
+            height=14,
+            font=(UI_FONT, 9),
+            bg=BG_CARD,
+            fg=INK_PRIMARY,
+            insertbackground=INK_PRIMARY,
+            relief="flat",
+            bd=0,
+            padx=10,
+            pady=8,
+            selectbackground="#E0F2FE",
+            selectforeground=BRAND_NAVY,
+        )
+        self.prompt_text.pack(fill="both", expand=True)
+        self.prompt_text.insert("1.0", pr.get("custom_instructions", DEFAULT_PROMPT))
+
+    def _reset_prompt(self) -> None:
+        self.prompt_text.delete("1.0", "end")
+        self.prompt_text.insert("1.0", DEFAULT_PROMPT)
+
+    # -----------------------------------------------------------------------
+    # Async Store Loading, Save & Check Execution
+    # -----------------------------------------------------------------------
+
+    def _load_stores_async(self) -> None:
+        def worker() -> None:
+            try:
+                stores = list_stores()
+                self.root.after(0, lambda: self._populate_stores(stores, None))
+            except Exception as exc:
+                self.root.after(0, lambda err=str(exc): self._populate_stores([], err))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _populate_stores(self, stores: List[Dict[str, Any]], err: Any) -> None:
+        for child in self.stores_frame.winfo_children():
+            child.destroy()
+        self.store_vars.clear()
+
+        if err:
+            tk.Label(
+                self.stores_frame,
+                text=f"Не вдалося прочитати Outlook: {err}",
+                font=(UI_FONT, 9),
+                bg=BG_CARD,
+                fg=SEM_ERR,
+                wraplength=560,
+                justify="left",
+            ).pack(anchor="w")
+            return
+        if not stores:
+            tk.Label(
+                self.stores_frame,
+                text="Скриньок не знайдено.",
+                font=(UI_FONT, 9),
+                bg=BG_CARD,
+                fg=INK_MUTED,
+            ).pack(anchor="w")
+            return
+
+        saved = set(self.cfg.get("outlook", {}).get("selected_stores", []))
+        names: List[str] = []
+        for s in stores:
+            name = s["display_name"]
+            names.append(name)
+            var = tk.BooleanVar(value=(name in saved) if saved else True)
+            self.store_vars[name] = var
+            suffix = f" ({s['inbox_count']} листів у Вхідних)" if s["has_inbox"] else " (без Вхідних)"
+            if s["is_default"]:
+                suffix += " [Основна]"
+            ttk.Checkbutton(
+                self.stores_frame,
+                text=f"{name}{suffix}",
+                variable=var,
+                style="Card.TCheckbutton",
+            ).pack(anchor="w", pady=1)
+        self.target_store_combo["values"] = [""] + names
+
+    def _collect_config(self) -> Dict[str, Any]:
+        cfg = copy.deepcopy(self.cfg)
+        self._save_provider_fields_to_mem(self._current_provider)
+        cfg["provider"] = self._current_provider
+        cfg["providers"] = copy.deepcopy(self.cfg["providers"])
+
+        ol = cfg.setdefault("outlook", {})
+        if self.store_vars:
+            ol["selected_stores"] = [n for n, v in self.store_vars.items() if v.get()]
+        ol["digest_scope"] = self.scope_var.get()
+        ol["target_store"] = self.target_store_var.get().strip()
+        ol["digest_folder_name"] = self.digest_folder_var.get().strip() or "AI Digest"
+        ol["lookback_hours"] = max(1, int(self.lookback_var.get().strip() or "24"))
+        ol["max_emails_per_store"] = max(1, int(self.max_emails_var.get().strip() or "50"))
+        ol["only_unread"] = bool(self.only_unread_var.get())
+        ol["skip_replied"] = bool(self.skip_replied_var.get())
+        ol["skip_bulk"] = bool(self.skip_bulk_var.get())
+        ol["exclude_senders"] = [x.strip() for x in self.exclude_senders_var.get().split(",") if x.strip()]
+
+        sc = cfg.setdefault("schedule", {})
+        sc["check_on_outlook_start"] = bool(self.on_start_var.get())
+        sc["outlook_start_delay_sec"] = max(5, int(self.delay_var.get().strip() or "45"))
+        sc["times"] = [x.strip() for x in self.times_var.get().split(",") if x.strip()]
+        sc["min_interval_minutes"] = max(1, int(self.min_interval_var.get().strip() or "30"))
+        sc["autostart_windows"] = bool(self.autostart_var.get())
+
+        pr = cfg.setdefault("prompt", {})
+        pr["language"] = self.lang_var.get()
+        pr["custom_instructions"] = self.prompt_text.get("1.0", "end").strip()
+
+        upd = cfg.setdefault("updates", {})
+        upd["auto_check"] = bool(self.auto_update_var.get())
+        return cfg
+
+    def _save_all(self) -> None:
+        try:
+            cfg = self._collect_config()
+            save_config(cfg)
+            self.cfg = cfg
+            try:
+                set_windows_autostart(cfg["schedule"]["autostart_windows"])
+            except Exception as reg_exc:
+                messagebox.showwarning(APP_NAME, f"Налаштування збережено, але автозапуск не оновлено: {reg_exc}")
+            self._set_status("Налаштування збережено.", kind="ok")
+            self._refresh_home_summary()
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, f"Помилка збереження: {exc}")
+
+    def _test_ai_async(self) -> None:
+        try:
+            cfg = self._collect_config()
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, str(exc))
+            return
+        self.btn_test_ai.configure(state="disabled")
+        self.ai_test_lbl.configure(text="Перевірка підключення...", fg=INK_BODY)
+
+        def worker() -> None:
+            ok, msg = test_connection(cfg)
+            color = SEM_OK if ok else SEM_ERR
+
+            def _done() -> None:
+                self.btn_test_ai.configure(state="normal")
+                self.ai_test_lbl.configure(text=msg, fg=color)
+
+            self.root.after(0, _done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _set_run_buttons_state(self, state: str) -> None:
+        for btn in (self.btn_run_new, self.btn_run_all, self.btn_preview):
+            btn.configure(state=state)
+
+    def _run_now_async(self, offline_preview: bool = False, ignore_seen: bool = True) -> None:
+        try:
+            cfg = self._collect_config()
+            save_config(cfg)
+            self.cfg = cfg
+            self._refresh_home_summary()
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, str(exc))
+            return
+
+        if offline_preview:
+            mode_txt = "тестовий збір без ШІ"
+        elif ignore_seen:
+            mode_txt = "перевірка всіх листів за період"
+        else:
+            mode_txt = "перевірка нових листів"
+        self._set_status(f"Виконується {mode_txt}...", kind="busy")
+        self._set_run_buttons_state("disabled")
+        self.progress.pack(side="left", padx=(12, 0))
+        self.progress.start(12)
+
+        def _finish(status_msg: str, popup_msg: str, is_error: bool) -> None:
+            self.progress.stop()
+            self.progress.pack_forget()
+            single = " ".join(status_msg.split())
+            self._set_status(single[:88] + "..." if len(single) > 88 else single, kind="error" if is_error else "ok")
+            self._set_run_buttons_state("normal")
+            self._refresh_home_summary()
+            (messagebox.showerror if is_error else messagebox.showinfo)(APP_NAME, popup_msg)
+
+        def worker() -> None:
+            trig = "Тест без ШІ" if offline_preview else ("Усі за період" if ignore_seen else "Нові листи")
+            try:
+                res = run_check(
+                    config=cfg,
+                    ignore_seen=ignore_seen,
+                    offline_preview=offline_preview,
+                    skip_if_empty=True,
+                    trigger=trig,
+                )
+                msg = res.get("message", "Готово!")
+                self.root.after(0, lambda: _finish(msg, msg, False))
+            except Exception as exc:
+                err_msg = f"Помилка: {exc}"
+                self.root.after(0, lambda: _finish(err_msg, err_msg, True))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _open_release_notes(self) -> None:
+        if self._available_update and self._available_update.release_url:
+            webbrowser.open(self._available_update.release_url)
+
+    def _show_update_banner(self, info: UpdateInfo) -> None:
+        self._available_update = info
+        self.update_title_var.set(f"Доступне оновлення v{info.latest_version} (поточна v{info.current_version})")
+        if not self.update_banner.winfo_ismapped():
+            self.update_banner.pack(fill="x", pady=(0, 9), before=self._home_act_card)
+
+    def _check_updates_async(self, silent: bool = False) -> None:
+        if not silent:
+            self.btn_check_update.configure(state="disabled")
+            self._set_status("Перевірка оновлень на GitHub...", kind="busy")
+
+        def worker() -> None:
+            try:
+                info = check_for_updates()
+                self.root.after(0, lambda: self._on_updates_checked(info, None, silent))
+            except Exception as exc:
+                self.root.after(0, lambda err=str(exc): self._on_updates_checked(None, err, silent))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_updates_checked(self, info: Optional[UpdateInfo], err: Optional[str], silent: bool) -> None:
+        if not silent:
+            self.btn_check_update.configure(state="normal")
+        if err:
+            if not silent:
+                self._set_status("Не вдалося перевірити оновлення.", kind="error")
+                messagebox.showerror(APP_NAME, f"Помилка перевірки оновлень:\n{err}")
+            return
+        if info is None:
+            return
+        if info.has_update:
+            self._show_update_banner(info)
+            if not silent:
+                self._set_status(f"Доступне оновлення v{info.latest_version}!", kind="ok")
+                self._select_page("home")
+        elif not silent:
+            self._set_status(f"У вас актуальна версія v{__version__}.", kind="ok")
+            messagebox.showinfo(APP_NAME, f"У вас встановлена остання версія {APP_NAME} v{__version__}.")
+
+    def _install_update_async(self) -> None:
+        info = self._available_update
+        if not info:
+            return
+        self.btn_install_update.configure(state="disabled", text="Завантаження...")
+        self._set_status(f"Завантаження оновлення v{info.latest_version}...", kind="busy")
+        self.progress.pack(side="left", padx=(12, 0))
+        self.progress.start(12)
+
+        def on_progress(done: int, total: int) -> None:
+            if total > 0:
+                pct = min(100, int(done * 100 / total))
+                self.root.after(0, lambda p=pct: self.btn_install_update.configure(text=f"{p}%"))
+
+        def worker() -> None:
+            try:
+                will_restart, msg = download_and_launch_update(info, progress_cb=on_progress, reopen_settings=True)
+                self.root.after(0, lambda: self._on_update_installed(will_restart, msg, None))
+            except Exception as exc:
+                self.root.after(0, lambda err=str(exc): self._on_update_installed(False, "", err))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_installed(self, will_restart: bool, msg: str, err: Optional[str]) -> None:
+        self.progress.stop()
+        self.progress.pack_forget()
+        if err:
+            self.btn_install_update.configure(state="normal", text="Оновити зараз")
+            self._set_status("Помилка оновлення.", kind="error")
+            messagebox.showerror(APP_NAME, f"Не вдалося оновити програму:\n{err}")
+            return
+        if will_restart:
+            self._set_status("Перезапуск для завершення оновлення...", kind="ok")
+            messagebox.showinfo(APP_NAME, msg)
+            self.root.destroy()
+        else:
+            self.btn_install_update.configure(state="normal", text="Оновити зараз")
+            self._set_status("Відкрито сторінку релізу.", kind="ok")
+            messagebox.showinfo(APP_NAME, msg)
+
+    def run(self) -> None:
+        self.root.mainloop()
+
+
+def open_settings_window() -> None:
+    if _focus_existing_window():
+        return
+    SettingsWindow().run()
+
+
+# ---------------------------------------------------------------------------
+# Windows System Tray Monitor
+# ---------------------------------------------------------------------------
+
+def _load_tray_icon(state: str = "idle") -> Image.Image:
+    png_path = get_asset_path(f"tray_{state}.png")
+    if png_path.exists():
+        try:
+            return Image.open(png_path).convert("RGBA")
+        except Exception:
+            pass
+    colors = {
+        "idle": BRAND_NAVY,
+        "unread": SEM_OK,
+        "urgent": SEM_ERR,
+        "busy": "#D97706",
+        "error": SEM_ERR,
+    }
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle((4, 4, 60, 60), radius=12, fill=colors.get(state, BRAND_NAVY))
+    draw.rectangle((14, 20, 50, 46), fill="#FFFFFF")
+    draw.line([(14, 20), (32, 35), (50, 20)], fill=colors.get(state, BRAND_NAVY), width=3)
+    return img
+
+
+class TrayMonitor:
+    def __init__(self, just_updated: bool = False) -> None:
+        self._stop_event = threading.Event()
+        self._check_lock = threading.Lock()
+        self._outlook_was_running = is_outlook_running()
+        self._session_checked_once = False
+        self._initial_running_checked = False
+        self._just_updated = just_updated
+        self._icon: Optional[pystray.Icon] = None
+        self._stop_win_event: int = 0
+        self._current_state: str = ""
+        self._last_unread_poll: float = 0.0
+        self._last_update_poll: float = 0.0
+
+    def _set_state(self, state: str, tooltip: str) -> None:
+        if self._icon is None:
+            return
+        if state != self._current_state:
+            self._icon.icon = _load_tray_icon(state)
+            self._current_state = state
+        self._icon.title = tooltip[:120]
+
+    def _notify(self, title: str, message: str) -> None:
+        if self._icon is not None:
+            try:
+                self._icon.notify(message[:240], title)
+            except Exception as exc:
+                logger.debug("Tray notification failed: %s", exc)
+
+    def _refresh_unread_indicator(self) -> None:
+        if not is_outlook_running():
+            if self._current_state not in ("busy", "error"):
+                self._set_state("idle", f"{APP_NAME} — очікує Outlook")
+            return
+        try:
+            ol = load_config().get("outlook", {})
+            unread, has_urgent = get_unread_digest_status(
+                digest_folder_name=ol.get("digest_folder_name", "AI Digest"),
+                target_store_name=ol.get("target_store", ""),
+                digest_scope=ol.get("digest_scope", "combined"),
+                selected_stores=ol.get("selected_stores") or None,
+            )
+            if unread > 0 and has_urgent:
+                self._set_state("urgent", f"{APP_NAME} — ТЕРМІНОВИЙ дайджест! (непрочитано: {unread})")
+            elif unread > 0:
+                self._set_state("unread", f"{APP_NAME} — є новий дайджест (непрочитано: {unread})")
+            else:
+                self._set_state("idle", f"{APP_NAME} — все прочитано")
+        except Exception as exc:
+            logger.debug("Unread digest poll skipped: %s", exc)
+
+    def _open_digest_in_outlook(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+        def worker() -> None:
+            try:
+                ol = load_config().get("outlook", {})
+                opened = open_digest_folder_in_outlook(
+                    digest_folder_name=ol.get("digest_folder_name", "AI Digest"),
+                    target_store_name=ol.get("target_store", ""),
+                    digest_scope=ol.get("digest_scope", "combined"),
+                    selected_stores=ol.get("selected_stores") or None,
+                )
+                if not opened:
+                    self._notify(APP_NAME, "Папку AI Digest ще не створено. Спочатку запустіть перевірку пошти.")
+            except Exception as exc:
+                self._notify(APP_NAME, f"Не вдалося відкрити Outlook: {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def trigger_check(
+        self,
+        reason: str = "manual",
+        ignore_seen: bool = False,
+        offline_preview: bool = False,
+        skip_if_empty: bool = True,
+    ) -> None:
+        reason_map = {
+            "manual_new": "Трей: нові",
+            "manual_all": "Трей: усі",
+            "outlook_start": "Старт Outlook",
+        }
+        trig_label = (
+            f"Розклад {reason.split('_', 1)[1]}"
+            if reason.startswith("schedule_")
+            else reason_map.get(reason, "Трей")
+        )
+
+        def worker() -> None:
+            if not self._check_lock.acquire(blocking=False):
+                return
+            try:
+                self._set_state("busy", f"{APP_NAME} — перевірка пошти...")
+                if reason.startswith("manual"):
+                    self._notify(APP_NAME, f"{trig_label}: перевірка пошти розпочата...")
+                res = run_check(
+                    ignore_seen=ignore_seen,
+                    offline_preview=offline_preview,
+                    skip_if_empty=skip_if_empty,
+                    trigger=trig_label,
+                )
+                self._session_checked_once = True
+                msg = res.get("message", "Готово")
+                self._refresh_unread_indicator()
+                if res.get("delivered"):
+                    self._notify(APP_NAME, msg)
+                elif not res.get("busy"):
+                    self._notify(APP_NAME, f"{trig_label}: {msg}")
+            except Exception as exc:
+                logger.exception("Check failed (%s): %s", reason, exc)
+                self._set_state("error", f"{APP_NAME} — помилка")
+                self._notify(APP_NAME, f"Помилка перевірки: {exc}")
+            finally:
+                self._check_lock.release()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _open_settings(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+        if _focus_existing_window():
+            return
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--settings"]
+        else:
+            pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+            exe = pythonw if os.path.exists(pythonw) else sys.executable
+            cmd = [exe, str(get_app_dir() / "main.py"), "--settings"]
+        subprocess.Popen(cmd, cwd=str(get_app_dir()))
+
+    def _open_logs(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+        os.startfile(str(get_log_dir()))
+
+    def _manual_check_update(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+        def worker() -> None:
+            try:
+                info = check_for_updates()
+                if info.has_update:
+                    self._notify(
+                        APP_NAME,
+                        f"Доступне оновлення v{info.latest_version}! Відкриваю вікно для оновлення в 1 клік.",
+                    )
+                    self._open_settings(_icon, _item)
+                else:
+                    self._notify(APP_NAME, f"У вас актуальна версія v{__version__}.")
+            except Exception as exc:
+                self._notify(APP_NAME, f"Не вдалося перевірити оновлення: {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _maybe_check_updates_bg(self, cfg: Dict[str, Any]) -> None:
+        upd_cfg = cfg.get("updates") or {}
+        if not upd_cfg.get("auto_check", True):
+            return
+        now = time.time()
+        if (now - self._last_update_poll) < 1800:  # Throttle in-memory polls to every 30 min
+            return
+        self._last_update_poll = now
+        interval_sec = max(1, int(upd_cfg.get("check_interval_hours", 24))) * 3600
+        state = load_state()
+        last_ts = float(state.get("last_update_check_ts", 0.0) or 0.0)
+        if (now - last_ts) < interval_sec:
+            return
+
+        def worker() -> None:
+            try:
+                info = check_for_updates()
+                st = load_state()
+                st["last_update_check_ts"] = time.time()
+                if info.has_update and st.get("notified_update_version") != info.latest_version:
+                    st["notified_update_version"] = info.latest_version
+                    save_state(st)
+                    self._notify(
+                        APP_NAME,
+                        f"Доступне оновлення v{info.latest_version} — відкрийте програму, щоб оновитись у 1 клік.",
+                    )
+                else:
+                    save_state(st)
+            except Exception as exc:
+                logger.debug("Background update check skipped: %s", exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _quit(self, icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+        self._stop_event.set()
+        icon.stop()
+
+    def _min_interval_ok(self, sc: dict) -> bool:
+        min_mins = int(sc.get("min_interval_minutes", 30))
+        last_ts = float(load_state().get("last_run_ts", 0.0) or 0.0)
+        return (time.time() - last_ts) >= min_mins * 60
+
+    def _check_schedule_slots(self, sc: dict) -> None:
+        times = sc.get("times") or []
+        if not times:
+            return
+        now = datetime.datetime.now()
+        today, now_hhmm = now.strftime("%Y-%m-%d"), now.strftime("%H:%M")
+        state = load_state()
+        slots = state.get("last_scheduled_slots") or {}
+        for slot in (str(t).strip() for t in times):
+            if len(slot) == 5 and ":" in slot and now_hhmm == slot and slots.get(slot) != today:
+                slots[slot] = today
+                state["last_scheduled_slots"] = slots
+                save_state(state)
+                if self._min_interval_ok(sc):
+                    self.trigger_check(f"schedule_{slot}", ignore_seen=False, skip_if_empty=True)
+                break
+
+    def _background_loop(self) -> None:
+        pending_start_at: Optional[float] = None
+        pending_bypass_interval = False
+        while not self._stop_event.is_set():
+            if self._stop_win_event and ctypes.windll.kernel32.WaitForSingleObject(self._stop_win_event, 0) == 0:
+                self._stop_event.set()
+                if self._icon is not None:
+                    self._icon.stop()
+                break
+            try:
+                cfg = load_config()
+                sc = cfg.get("schedule", {})
+                self._maybe_check_updates_bg(cfg)
+                running_now = is_outlook_running()
+
+                # Edge case: Outlook was already running at the exact moment AIMC launched
+                if not self._initial_running_checked:
+                    self._initial_running_checked = True
+                    if running_now and self._outlook_was_running and sc.get("check_on_outlook_start", True):
+                        if self._min_interval_ok(sc):
+                            delay = max(5, int(sc.get("outlook_start_delay_sec", 45)))
+                            pending_start_at = time.time() + delay
+                            pending_bypass_interval = False
+                            logger.info("Outlook already running at tray startup; scheduling check in %ds", delay)
+                            self._set_state("idle", f"{APP_NAME} — перевірка через {delay} сек...")
+                            self._notify(APP_NAME, f"Outlook активний — автоперевірка пошти через {delay} сек.")
+
+                if running_now and not self._outlook_was_running:
+                    if sc.get("check_on_outlook_start", True):
+                        can_run = (not self._session_checked_once) or self._min_interval_ok(sc)
+                        if can_run:
+                            delay = max(5, int(sc.get("outlook_start_delay_sec", 45)))
+                            pending_start_at = time.time() + delay
+                            pending_bypass_interval = not self._session_checked_once
+                            logger.info("Outlook started; scheduling check in %ds", delay)
+                            self._set_state("idle", f"{APP_NAME} — Outlook запущено, перевірка через {delay} сек...")
+                            self._notify(APP_NAME, f"Outlook запущено — автоперевірка пошти через {delay} сек.")
+                        else:
+                            min_mins = int(sc.get("min_interval_minutes", 30))
+                            logger.info("Outlook started; check skipped due to min_interval_minutes=%d", min_mins)
+                            self._notify(
+                                APP_NAME,
+                                f"Outlook запущено (перевірку пропущено: мін. інтервал {min_mins} хв).",
+                            )
+                elif not running_now:
+                    pending_start_at = None
+                    pending_bypass_interval = False
+                self._outlook_was_running = running_now
+
+                if pending_start_at is not None and time.time() >= pending_start_at:
+                    bypass = pending_bypass_interval
+                    pending_start_at = None
+                    pending_bypass_interval = False
+                    if running_now and (bypass or self._min_interval_ok(sc)):
+                        self.trigger_check("outlook_start", ignore_seen=False, skip_if_empty=True)
+
+                if running_now:
+                    self._check_schedule_slots(sc)
+                    # Refresh unread/urgent badge every 25s when idle
+                    if (
+                        not self._check_lock.locked()
+                        and pending_start_at is None
+                        and self._current_state != "error"
+                        and (time.time() - self._last_unread_poll) >= 25.0
+                    ):
+                        self._last_unread_poll = time.time()
+                        self._refresh_unread_indicator()
+                else:
+                    if self._current_state not in ("idle", "busy", "error"):
+                        self._set_state("idle", f"{APP_NAME} — очікує Outlook")
+            except Exception as exc:
+                logger.warning("Watcher loop error: %s", exc)
+            self._stop_event.wait(5.0)
+
+    def run(self) -> None:
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AIMailChecker.App")
+        except Exception:
+            pass
+        handle = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\AIMailCheckerTrayMutex")
+        if ctypes.windll.kernel32.GetLastError() == 183:
+            return
+        self._stop_win_event = ctypes.windll.kernel32.CreateEventW(None, True, False, STOP_EVENT_NAME)
+        try:
+            register_url_protocol()
+        except Exception:
+            pass
+
+        menu = pystray.Menu(
+            pystray.MenuItem(f"Відкрити {APP_NAME}", self._open_settings, default=True),
+            pystray.MenuItem("Відкрити AI Digest в Outlook", self._open_digest_in_outlook),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Перевірити останні (нові)", lambda i, it: self.trigger_check("manual_new")),
+            pystray.MenuItem("Перевірити всі за період", lambda i, it: self.trigger_check("manual_all", ignore_seen=True)),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Перевірити оновлення", self._manual_check_update),
+            pystray.MenuItem("Відкрити логи", self._open_logs),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Вихід", self._quit),
+        )
+        self._icon = pystray.Icon("ai_mail_checker", _load_tray_icon("idle"), f"{APP_NAME} — очікує Outlook", menu)
+        self._current_state = "idle"
+
+        def _on_ready(icon: pystray.Icon) -> None:
+            icon.visible = True
+            sync_installed_version_meta()
+            if self._just_updated:
+                self._notify(APP_NAME, f"Успішно оновлено до v{__version__}! Усі налаштування збережено.")
+            threading.Thread(target=self._background_loop, daemon=True).start()
+
+        try:
+            self._icon.run(setup=_on_ready)
+        finally:
+            self._stop_event.set()
+            if self._stop_win_event:
+                ctypes.windll.kernel32.CloseHandle(self._stop_win_event)
+                self._stop_win_event = 0
+            if handle:
+                ctypes.windll.kernel32.CloseHandle(handle)
