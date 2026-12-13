@@ -1315,7 +1315,6 @@ class SettingsWindow:
         c2, b2 = _make_card(f, title=self._t("ai_card_model"), pad=(16, 13))
         c2.pack(fill="x")
         b2.columnconfigure(1, weight=1)
-        b2.columnconfigure(2, weight=0)
 
         tk.Label(b2, text=self._t("ai_lbl_model"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
             row=0, column=0, sticky="w", pady=6
@@ -1325,18 +1324,8 @@ class SettingsWindow:
         self.model_combo.grid(row=0, column=1, sticky="ew", pady=6, padx=(12, 0))
         self.model_combo.bind("<<ComboboxSelected>>", self._on_model_selected)
 
-        self.btn_refresh_models = _FlatButton(
-            b2,
-            text=self._t("btn_refresh_models"),
-            command=self._load_models_async,
-            variant="subtle",
-            padx=12,
-            pady=5,
-        )
-        self.btn_refresh_models.grid(row=0, column=2, sticky="ew", pady=6, padx=(8, 0))
-
         tier_row = tk.Frame(b2, bg=BG_CARD)
-        tier_row.grid(row=1, column=1, columnspan=2, sticky="w", padx=(12, 0), pady=(2, 2))
+        tier_row.grid(row=1, column=1, sticky="w", padx=(12, 0), pady=(2, 2))
         tk.Label(tier_row, text=self._t("ai_filter"), font=(UI_FONT, 8), bg=BG_CARD, fg=INK_MUTED).pack(
             side="left", padx=(0, 8)
         )
@@ -1365,7 +1354,7 @@ class SettingsWindow:
             wraplength=self._s(460),
             justify="left",
             anchor="w",
-        ).grid(row=2, column=1, columnspan=2, sticky="w", padx=(12, 0), pady=(2, 0))
+        ).grid(row=2, column=1, sticky="w", padx=(12, 0), pady=(2, 0))
 
         self._load_provider_fields(self._current_provider)
 
@@ -1507,7 +1496,6 @@ class SettingsWindow:
         except Exception as exc:
             messagebox.showerror(APP_NAME, str(exc))
             return
-        self.btn_refresh_models.configure(state="disabled")
         self.model_hint_var.set(self._t("models_loading"))
 
         def worker() -> None:
@@ -1520,7 +1508,6 @@ class SettingsWindow:
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_models_loaded(self, models: List[Dict[str, str]], err: Any) -> None:
-        self.btn_refresh_models.configure(state="normal")
         if err:
             self.model_hint_var.set(self._t("models_failed", err=err))
             return
@@ -2016,16 +2003,33 @@ class SettingsWindow:
             return
         self.btn_test_ai.configure(state="disabled")
         self.ai_test_lbl.configure(text=self._t("ai_testing"), fg=INK_BODY)
+        self.model_hint_var.set(self._t("models_loading"))
 
         def worker() -> None:
+            models: List[Dict[str, str]] = []
+            models_err: Optional[str] = None
+            auto_model: str = ""
+            try:
+                models = fetch_available_models(cfg)
+            except Exception as exc:
+                models_err = str(exc)
+
+            prov = cfg.get("provider", "gemini")
+            pcfg = cfg.setdefault("providers", {}).setdefault(prov, {})
+            if models and not parse_model_id(pcfg.get("model", "")):
+                auto_model = parse_model_id(models[0].get("id", ""))
+                if auto_model:
+                    pcfg["model"] = auto_model
+
             ok, msg = test_connection(cfg)
             color = SEM_OK if ok else SEM_ERR
 
             def _done() -> None:
                 self.btn_test_ai.configure(state="normal")
+                self._on_models_loaded(models, models_err)
+                if auto_model and not self.model_var.get().strip():
+                    self.model_var.set(auto_model)
                 self.ai_test_lbl.configure(text=msg, fg=color)
-                if ok and not self._loaded_models:
-                    self._load_models_async()
 
             self.root.after(0, _done)
 

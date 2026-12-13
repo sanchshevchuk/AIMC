@@ -4,6 +4,16 @@
 
 ---
 
+## v0.6.8 (2026-12-13) — Unified "Test Connection & Load Models" Action
+
+### Improved
+- **Unified AI Check & Model Refresh (`src/ui.py`, `src/ui_i18n.py`):**
+  - Merged **Test AI Connection** and **Refresh list** into a single **Test connection & load models** button (localized across all 10 UI languages).
+  - One click fetches the latest models from the selected provider API, auto-fills the first available model if the field is empty, and verifies live AI connectivity.
+  - Expanded the Model selector combobox to full card width for a cleaner layout.
+
+---
+
 ## v0.6.7 (2026-12-13) — Live 10-Language Desktop UI, Reordered AI Setup & Trusted Protocol Fix
 
 ### New & Improved
