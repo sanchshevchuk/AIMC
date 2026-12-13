@@ -69,6 +69,13 @@ MODEL_HINTS = {
     "openai_compatible": "Напр.: qwen2.5:7b, llama3.1:8b (Ollama: http://localhost:11434/v1)",
 }
 
+PROVIDER_API_URLS = {
+    "gemini": "https://aistudio.google.com/apikey",
+    "openai": "https://platform.openai.com/api-keys",
+    "claude": "https://console.anthropic.com/settings/keys",
+    "openai_compatible": "https://ollama.com/download",
+}
+
 # ---------------------------------------------------------------------------
 # Design Tokens (Shared with Outlook Digest & assets/logo.png)
 # ---------------------------------------------------------------------------
@@ -1151,6 +1158,7 @@ class SettingsWindow:
         c1, b1 = _make_card(f, title="Провайдер і модель", pad=(16, 14))
         c1.pack(fill="x", pady=(0, 12))
         b1.columnconfigure(1, weight=1)
+        b1.columnconfigure(2, weight=0)
 
         tk.Label(b1, text="Провайдер ШІ", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
             row=0, column=0, sticky="w", pady=6
@@ -1167,30 +1175,36 @@ class SettingsWindow:
         combo.grid(row=0, column=1, sticky="ew", pady=6, padx=(12, 0))
         combo.bind("<<ComboboxSelected>>", self._on_provider_changed)
 
+        self.btn_get_api = _FlatButton(
+            b1,
+            text="Отримати API",
+            command=self._open_provider_api_page,
+            variant="subtle",
+            padx=12,
+            pady=5,
+        )
+        self.btn_get_api.grid(row=0, column=2, sticky="ew", pady=6, padx=(8, 0))
+
         tk.Label(b1, text="Модель", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
             row=1, column=0, sticky="w", pady=6
         )
-        model_row = tk.Frame(b1, bg=BG_CARD)
-        model_row.grid(row=1, column=1, sticky="ew", pady=6, padx=(12, 0))
-        model_row.columnconfigure(0, weight=1)
-
         self.model_var = tk.StringVar()
-        self.model_combo = ttk.Combobox(model_row, textvariable=self.model_var)
-        self.model_combo.grid(row=0, column=0, sticky="ew")
+        self.model_combo = ttk.Combobox(b1, textvariable=self.model_var)
+        self.model_combo.grid(row=1, column=1, sticky="ew", pady=6, padx=(12, 0))
         self.model_combo.bind("<<ComboboxSelected>>", self._on_model_selected)
 
         self.btn_refresh_models = _FlatButton(
-            model_row,
+            b1,
             text="Оновити список",
             command=self._load_models_async,
             variant="subtle",
             padx=12,
             pady=5,
         )
-        self.btn_refresh_models.grid(row=0, column=1, padx=(8, 0))
+        self.btn_refresh_models.grid(row=1, column=2, sticky="ew", pady=6, padx=(8, 0))
 
         tier_row = tk.Frame(b1, bg=BG_CARD)
-        tier_row.grid(row=2, column=1, sticky="w", padx=(12, 0), pady=(2, 2))
+        tier_row.grid(row=2, column=1, columnspan=2, sticky="w", padx=(12, 0), pady=(2, 2))
         tk.Label(tier_row, text="Фільтр:", font=(UI_FONT, 8), bg=BG_CARD, fg=INK_MUTED).pack(
             side="left", padx=(0, 8)
         )
@@ -1212,10 +1226,10 @@ class SettingsWindow:
             font=(UI_FONT, 8),
             bg=BG_CARD,
             fg=INK_MUTED,
-            wraplength=460,
+            wraplength=self._s(460),
             justify="left",
             anchor="w",
-        ).grid(row=3, column=1, sticky="w", padx=(12, 0), pady=(2, 0))
+        ).grid(row=3, column=1, columnspan=2, sticky="w", padx=(12, 0), pady=(2, 0))
 
         # Card 2: Credentials & Connection Test
         c2, b2 = _make_card(f, title="Автентифікація та підключення", pad=(16, 14))
@@ -1274,6 +1288,10 @@ class SettingsWindow:
         self.ai_test_lbl.grid(row=3, column=1, sticky="w", padx=(12, 0), pady=(4, 0))
 
         self._load_provider_fields(self._current_provider)
+
+    def _open_provider_api_page(self) -> None:
+        url = PROVIDER_API_URLS.get(self._current_provider, PROVIDER_API_URLS["gemini"])
+        webbrowser.open(url)
 
     def _on_model_selected(self, _event: Any = None) -> None:
         clean_id = parse_model_id(self.model_var.get())

@@ -4,6 +4,14 @@
 
 ---
 
+## v0.6.2 (2026-12-13) — Direct "Get API" Button in AI Provider Settings
+
+### New & Improved
+- **Direct "Get API" Button (`src/ui.py`):**
+  - Added an **«Отримати API»** button directly next to the AI Provider selector (aligned cleanly above **«Оновити список»** in a 3-column grid) that opens the official API key page for the selected provider (Google AI Studio, OpenAI Platform, Anthropic Console, or Ollama).
+
+---
+
 ## v0.6.1 (2026-12-13) — Fluent Installer Wizard, 10-Language Digest & English Prompt
 
 ### New & Improved
