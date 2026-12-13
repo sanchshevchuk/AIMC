@@ -78,6 +78,37 @@ class TestUpdaterSecurity(unittest.TestCase):
         self.assertIn("fso.MoveFile bak, dst", vbs)
         self.assertIn('_PYI_APPLICATION_HOME_DIR', vbs)
 
+    def test_sha256_asset_selection_and_filename_parsing(self) -> None:
+        h_other = "1" * 64
+        h_target = "a" * 64
+        multi = f"{h_other}  OtherTool.zip\n{h_target}  *AIMailChecker.exe\n"
+        self.assertEqual(updater._parse_sha256_for_asset(multi, "AIMailChecker.exe"), h_target)
+
+        bsd = f"SHA256 (AIMailChecker.exe) = {h_target.upper()}\n"
+        self.assertEqual(updater._parse_sha256_for_asset(bsd, "AIMailChecker.exe"), h_target)
+
+        # Single bare hash succeeds, but ambiguous multi-hash without filename match fails closed
+        self.assertEqual(updater._parse_sha256_for_asset(f"{h_target}\n", "AIMailChecker.exe"), h_target)
+        with self.assertRaises(RuntimeError):
+            updater._parse_sha256_for_asset(f"{h_other}  OtherTool.zip\n{h_target}  Wrong.exe\n", "AIMailChecker.exe")
+        with self.assertRaises(RuntimeError):
+            updater._parse_sha256_for_asset(f"{h_other}\n{h_target}\n", "AIMailChecker.exe")
+
+        # check_for_updates prefers exact <asset_name>.sha256 over other sha256 assets
+        release_resp = MagicMock(status_code=200)
+        release_resp.json = lambda: {
+            "tag_name": "v9.9.9",
+            "html_url": "https://github.com/sanchshevchuk/AIMC/releases/tag/v9.9.9",
+            "assets": [
+                {"name": "AIMailChecker.exe", "browser_download_url": "https://github.com/sanchshevchuk/AIMC/releases/download/v9.9.9/AIMailChecker.exe", "size": 5000000},
+                {"name": "AIMailChecker.exe.sha256", "browser_download_url": "https://github.com/sanchshevchuk/AIMC/releases/download/v9.9.9/AIMailChecker.exe.sha256"},
+                {"name": "source.tar.gz.sha256", "browser_download_url": "https://github.com/sanchshevchuk/AIMC/releases/download/v9.9.9/source.tar.gz.sha256"},
+            ],
+        }
+        with patch("requests.get", return_value=release_resp):
+            info = updater.check_for_updates()
+        self.assertTrue(info.sha256_url.endswith("AIMailChecker.exe.sha256"))
+
 
 if __name__ == "__main__":
     unittest.main()

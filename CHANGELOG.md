@@ -5,6 +5,21 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.7.6] — 2026-12-13
+
+### Security & Reliability
+- **Process-Verified Window Closing (`src/core.py`):** Hardened `close_other_app_windows()` to verify the owning process executable via `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `QueryFullProcessImageNameW`, closing only `AIMailChecker.exe` (or `python.exe`/`pythonw.exe` in dev mode) and never browsers, Explorer, or editors whose titles contain `AI Mail Checker`.
+- **Strict `.sha256` Asset Selection & Filename Parsing (`src/updater.py`):** Preferred exact `<asset_name>.sha256` release assets and added `_parse_sha256_for_asset()` supporting GNU (`hash  filename`) and BSD (`SHA256 (filename) = hash`) formats with strict fail-closed matching against `AIMailChecker.exe`.
+- **Subject Redaction Before Cloud AI (`src/ai.py`):** Applied `redact_sensitive_text()` to email subjects in addition to bodies before cloud AI calls (masking OTP codes, cards, and IBANs while keeping authoritative subjects in the local Outlook digest).
+- **Safe DPAPI Failure Preservation & Single-Move Corrupt Quarantine (`src/core.py`):** Preserved undecrypted `dpapi:...` blobs across `save_config()` when DPAPI fails transiently (keeping in-memory `api_key` empty), and quarantined corrupt JSON files via `os.replace()` instead of repeatedly copying `.corrupt.*` backups on every tray poll.
+
+### Improved
+- **Priority-Aware Cross-Chunk Thread Superseding (`src/ai.py`):** Prevented unhandled lower-priority (`fyi`) follow-ups in a later chunk from burying unresolved `urgent`/`invoices`/`important` threads, while still allowing genuinely handled (`replied`/`forwarded`/paid) follow-ups to resolve and demote the thread.
+- **Weekend-Safe Incremental Lookback Window (`src/ai.py`):** Extended incremental (`ignore_seen=False`) checks via `_effective_lookback_hours()` to `max(lookback_hours, now - last_run_ts)` capped at 96 hours so Monday morning checks never miss weekend emails, while preserving exact `lookback_hours` for "Check all in period".
+- **Digest Coverage-Gap Indicator (`src/ai.py`, `src/outlook.py`, `src/i18n.py`):** Added a subtle 10-language footer warning shown only when `unaccounted_count > 0` emails were neither classified nor counted in `skipped_count`.
+
+---
+
 ## [0.7.5] — 2026-12-13
 
 ### Fixed

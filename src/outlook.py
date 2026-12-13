@@ -1207,6 +1207,17 @@ def build_digest_email(
         if multi_mailbox
         else loc["scanned_meta"].format(n=total_scanned)
     )
+    try:
+        unaccounted_n = max(0, int(analysis.get("unaccounted_count") or 0))
+    except (TypeError, ValueError):
+        unaccounted_n = 0
+    unclassified_row = (
+        f'<tr><td colspan="2" style="font-family:{FONT};font-size:10.5px;font-weight:bold;'
+        f'color:{C_IMPORTANT_INK};padding-bottom:4px;">'
+        f'{_esc(loc["unclassified_note"].format(n=unaccounted_n))}</td></tr>'
+        if unaccounted_n > 0
+        else ""
+    )
     html_body = f"""<!DOCTYPE html>
 <html>
 <head><meta charset="utf-8">
@@ -1254,6 +1265,7 @@ def build_digest_email(
     <tr>
       <td bgcolor="#FFFFFF" style="background-color:#FFFFFF;padding:7px 14px;border-top:1px solid {C_CARD_BORDER};font-family:{FONT};font-size:10.5px;color:{C_MUTED};word-wrap:break-word;">
         <table width="100%" cellpadding="0" cellspacing="0" border="0" style="table-layout:fixed;border-collapse:collapse;">
+          {unclassified_row}
           <tr>
             <td align="left" style="font-family:{FONT};font-size:10.5px;color:{C_MUTED};">{loc["footer_hint"]}</td>
             <td width="115" align="right" style="font-family:{FONT};font-size:10.5px;font-weight:bold;color:#475569;">AI Mail Checker</td>

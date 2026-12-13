@@ -1,6 +1,7 @@
 import datetime
 import json
 import logging
+import math
 import re
 import sys
 import time
@@ -246,6 +247,7 @@ def _format_emails_for_prompt(emails: List[EmailMessage], redact: bool = True) -
             to_cc.append(f"CC: {_neutralize_tags(msg.cc_line)}")
         to_cc_str = ("\n" + "\n".join(to_cc)) if to_cc else ""
         att_str = f"\nAttachments: {', '.join(_neutralize_tags(a) for a in msg.attachments)}" if msg.attachments else ""
+        subj_raw = redact_sensitive_text(msg.subject) if redact else msg.subject
         body_raw = redact_sensitive_text(msg.body_snippet) if redact else msg.body_snippet
         reply_raw = redact_sensitive_text(msg.reply_snippet) if redact else msg.reply_snippet
         reply_ctx = (
@@ -263,7 +265,7 @@ def _format_emails_for_prompt(emails: List[EmailMessage], redact: bool = True) -
             f"Mailbox: {_neutralize_tags(msg.store_name)}\n"
             f"Date: {msg.received_str}\n"
             f"From: {_neutralize_tags(sender_str)}{to_cc_str}\n"
-            f"Subject: {_neutralize_tags(msg.subject)}\n"
+            f"Subject: {_neutralize_tags(subj_raw)}\n"
             f"Status: {', '.join(flags)}{att_str}\n"
             f"Body:\n{_neutralize_tags(body_raw) or '(empty email)'}{reply_ctx}\n"
             f"</email>"
@@ -698,6 +700,7 @@ def _enrich_with_links(analysis: Dict[str, Any], emails: List[EmailMessage], sta
                 item["_conv_id"] = msg.conversation_id
                 item["_sender_email"] = (msg.sender_email or msg.sender_name or "").strip().lower()
                 item["_received_ts"] = msg.received_time.timestamp()
+                item["_handled"] = bool(msg.replied or msg.forwarded)
                 if msg.replied:
                     item["reply_status"] = f"Є відповідь ({msg.reply_time_str})" if msg.reply_time_str else "Є відповідь"
                 elif msg.forwarded:
@@ -721,6 +724,7 @@ def _enrich_with_links(analysis: Dict[str, Any], emails: List[EmailMessage], sta
                             "_conv_id": msg.conversation_id,
                             "_sender_email": (msg.sender_email or msg.sender_name or "").strip().lower(),
                             "_received_ts": msg.received_time.timestamp(),
+                            "_handled": True,
                         }
                     )
                     continue
@@ -743,6 +747,7 @@ def _enrich_with_links(analysis: Dict[str, Any], emails: List[EmailMessage], sta
             item["_conv_id"] = msg.conversation_id
             item["_sender_email"] = (msg.sender_email or msg.sender_name or "").strip().lower()
             item["_received_ts"] = msg.received_time.timestamp()
+            item["_handled"] = bool(msg.replied or msg.forwarded)
             if msg.replied:
                 item["reply_status"] = f"Є відповідь ({msg.reply_time_str})" if msg.reply_time_str else "Є відповідь"
             elif msg.forwarded:
@@ -787,10 +792,12 @@ def _enrich_with_links(analysis: Dict[str, Any], emails: List[EmailMessage], sta
         if m.entry_id not in seen_entry_ids
         and not (m.conversation_id and m.conversation_id in matched_convs)
     ]
-    if len(unaccounted) > skipped_cnt:
+    gap = max(0, len(unaccounted) - skipped_cnt)
+    analysis["unaccounted_count"] = gap
+    if gap > 0:
         logger.warning(
             "AI coverage gap: %d of %d emails neither classified nor accounted for in skipped_count (%d).",
-            len(unaccounted) - skipped_cnt,
+            gap,
             len(emails),
             skipped_cnt,
         )
@@ -805,6 +812,7 @@ def _finalize_analysis_sections(analysis: Dict[str, Any]) -> None:
             item.pop("_conv_id", None)
             item.pop("_sender_email", None)
             item.pop("_received_ts", None)
+            item.pop("_handled", None)
         analysis[sec] = items
 
 
@@ -846,6 +854,7 @@ def _analyze_and_enrich(
         "important": [],
         "fyi": [],
         "skipped_count": 0,
+        "unaccounted_count": 0,
     }
     seen_urls = set()
     by_conv: Dict[str, Tuple[str, Dict[str, Any]]] = {}
@@ -853,6 +862,7 @@ def _analyze_and_enrich(
     latest_summary = ""
     active_model = model_override
     total_chunks = (len(ordered) + batch_size - 1) // batch_size
+    sec_priority = {"fyi": 0, "important": 1, "invoices": 2, "urgent": 3}
 
     def _norm_thread(subj: str) -> str:
         s = (subj or "").strip().lower()
@@ -865,6 +875,17 @@ def _analyze_and_enrich(
 
     def _remove_item(sec_name: str, target_item: Dict[str, Any]) -> None:
         merged[sec_name] = [it for it in merged[sec_name] if it is not target_item]
+
+    def _can_supersede(old_sec: str, new_sec: str, new_item: Dict[str, Any]) -> bool:
+        if sec_priority.get(new_sec, 0) >= sec_priority.get(old_sec, 0):
+            return True
+        if bool(new_item.get("_handled")):
+            return True
+        if old_sec == "invoices":
+            txt = f"{new_item.get('subject', '')} {new_item.get('summary', '')}"
+            if _INVOICE_PAID_OR_DUP_RE.search(txt):
+                return True
+        return False
 
     for idx in range(0, len(ordered), batch_size):
         chunk = ordered[idx : idx + batch_size]
@@ -886,12 +907,18 @@ def _analyze_and_enrich(
 
                 if url and url in seen_urls:
                     continue
-                # Chunks run oldest -> newest, so a later chunk supersedes an older thread entry
+                # Chunks run oldest -> newest: supersede only when priority is >= old section
+                # OR the newer message explicitly resolves/handles the thread (replied/forwarded/paid).
+                prev_match = None
                 if conv_id and conv_id in by_conv:
-                    old_sec, old_item = by_conv[conv_id]
-                    _remove_item(old_sec, old_item)
+                    prev_match = by_conv[conv_id]
                 elif not conv_id and pair_key is not None and pair_key in by_pair:
-                    old_sec, old_item = by_pair[pair_key]
+                    prev_match = by_pair[pair_key]
+
+                if prev_match is not None:
+                    old_sec, old_item = prev_match
+                    if not _can_supersede(old_sec, sec, item):
+                        continue
                     _remove_item(old_sec, old_item)
 
                 if url:
@@ -903,6 +930,10 @@ def _analyze_and_enrich(
                     by_pair[pair_key] = (sec, item)
         try:
             merged["skipped_count"] += max(0, int(part.get("skipped_count") or 0))
+        except (TypeError, ValueError):
+            pass
+        try:
+            merged["unaccounted_count"] += max(0, int(part.get("unaccounted_count") or 0))
         except (TypeError, ValueError):
             pass
         chunk_sum = str(part.get("overall_summary") or "").strip()
@@ -918,6 +949,26 @@ def _has_digest_items(analysis: Dict[str, Any]) -> bool:
     return any(analysis.get(k) for k in ("urgent", "invoices", "important", "fyi"))
 
 
+def _effective_lookback_hours(
+    configured_hours: int,
+    last_run_ts: float,
+    ignore_seen: bool,
+    now_ts: Optional[float] = None,
+    max_auto_hours: int = 96,
+) -> int:
+    """Extend incremental lookback window to cover gaps (e.g. weekends) since last_run_ts up to max_auto_hours."""
+    base = max(1, int(configured_hours))
+    if ignore_seen or not last_run_ts or last_run_ts <= 0:
+        return base
+    now = time.time() if now_ts is None else float(now_ts)
+    elapsed_sec = now - float(last_run_ts)
+    if elapsed_sec <= base * 3600:
+        return base
+    gap_hours = math.ceil(elapsed_sec / 3600.0)
+    cap = max(base, int(max_auto_hours))
+    return min(cap, max(base, gap_hours))
+
+
 def _process_batch(
     batch_emails: List[EmailMessage],
     batch_stats: Dict[str, Any],
@@ -927,9 +978,10 @@ def _process_batch(
     mailbox_label: str,
     offline_preview: bool,
     model_override: str = "",
+    effective_lookback: Optional[int] = None,
 ) -> Dict[str, Any]:
     ol_cfg = cfg.get("outlook", {})
-    lookback_hours = int(ol_cfg.get("lookback_hours", 24))
+    lookback_hours = int(effective_lookback) if effective_lookback is not None else int(ol_cfg.get("lookback_hours", 24))
     provider_name = cfg.get("provider", "gemini")
 
     analysis, used_model = _analyze_and_enrich(
@@ -1004,9 +1056,15 @@ def run_check(
                 pass
 
         ol_cfg = cfg.get("outlook", {})
+        configured_lh = int(ol_cfg.get("lookback_hours", 24))
+        last_run_ts = float(state.get("last_run_ts") or 0.0)
+        effective_lh = _effective_lookback_hours(configured_lh, last_run_ts, ignore_seen=ignore_seen)
+        if effective_lh > configured_lh:
+            logger.info("Extended incremental lookback window from %dh to %dh based on last_run_ts", configured_lh, effective_lh)
+
         emails, stats = fetch_recent_emails(
             selected_stores=ol_cfg.get("selected_stores") or None,
-            lookback_hours=int(ol_cfg.get("lookback_hours", 24)),
+            lookback_hours=effective_lh,
             max_emails_per_store=int(ol_cfg.get("max_emails_per_store", 50)),
             only_unread=bool(ol_cfg.get("only_unread", False)),
             skip_replied=bool(ol_cfg.get("skip_replied", False)),
@@ -1017,7 +1075,7 @@ def run_check(
 
         if not emails:
             now_str = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
-            lh = int(ol_cfg.get("lookback_hours", 24))
+            lh = effective_lh
             scanned = int(stats.get("scanned_in_window", 0))
             skipped_seen = int(stats.get("skipped_seen", 0))
             if scanned == 0:
@@ -1052,7 +1110,15 @@ def run_check(
                     "skipped_sender": 0,
                 }
                 res_batch = _process_batch(
-                    store_emails, per_stats, cfg, state, store_name, store_name, offline_preview, model_override=active_model
+                    store_emails,
+                    per_stats,
+                    cfg,
+                    state,
+                    store_name,
+                    store_name,
+                    offline_preview,
+                    model_override=active_model,
+                    effective_lookback=effective_lh,
                 )
                 if res_batch.get("used_model"):
                     active_model = res_batch["used_model"]
@@ -1062,7 +1128,7 @@ def run_check(
                     mark_ids_seen(state, [m.entry_id for m in store_emails])
                 save_state(state)
         elif len(by_store) > 1:
-            lookback_hours = int(ol_cfg.get("lookback_hours", 24))
+            lookback_hours = effective_lh
             provider_name = cfg.get("provider", "gemini")
             merged: Dict[str, Any] = {
                 "overall_summary": "",
@@ -1071,6 +1137,7 @@ def run_check(
                 "important": [],
                 "fyi": [],
                 "skipped_count": 0,
+                "unaccounted_count": 0,
             }
             summaries: List[str] = []
             active_model = ""
@@ -1090,6 +1157,7 @@ def run_check(
                             item["mailbox"] = store_name
                             merged[key].append(item)
                 merged["skipped_count"] += int(part.get("skipped_count") or 0)
+                merged["unaccounted_count"] += max(0, int(part.get("unaccounted_count") or 0))
                 s_txt = str(part.get("overall_summary") or "").strip()
                 if s_txt:
                     summaries.append(f"{store_name}: {s_txt}")
@@ -1133,7 +1201,18 @@ def run_check(
                     }
                 )
         else:
-            deliveries.append(_process_batch(emails, stats, cfg, state, ol_cfg.get("target_store", ""), "", offline_preview))
+            deliveries.append(
+                _process_batch(
+                    emails,
+                    stats,
+                    cfg,
+                    state,
+                    ol_cfg.get("target_store", ""),
+                    "",
+                    offline_preview,
+                    effective_lookback=effective_lh,
+                )
+            )
 
         if not offline_preview:
             mark_ids_seen(state, [m.entry_id for m in emails])

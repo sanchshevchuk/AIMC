@@ -217,6 +217,40 @@ class TestCoreStorageAndSecurity(unittest.TestCase):
         )
         reg_path.unlink()
 
+    def test_process_filter_rejects_browsers_and_explorer(self) -> None:
+        self.assertTrue(core._is_aimc_window_process("AIMailChecker.exe", "AI Mail Checker v0.7.5", is_frozen=True))
+        self.assertFalse(core._is_aimc_window_process("chrome.exe", "AI Mail Checker — GitHub", is_frozen=True))
+        self.assertFalse(core._is_aimc_window_process("msedge.exe", "AI Mail Checker — GitHub", is_frozen=False))
+        self.assertFalse(core._is_aimc_window_process("explorer.exe", "AI Mail Checker", is_frozen=False))
+        self.assertFalse(core._is_aimc_window_process("Code.exe", "AI Mail Checker", is_frozen=False))
+        self.assertTrue(core._is_aimc_window_process("pythonw.exe", "AI Mail Checker v0.7.5", is_frozen=False))
+        self.assertFalse(core._is_aimc_window_process("pythonw.exe", "AI Mail Checker v0.7.5", is_frozen=True))
+
+    def test_corrupt_moved_once_and_dpapi_blob_preserved_on_decrypt_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cfg_path = tmp_dir / "config.json"
+            with patch.object(core, "get_config_path", return_value=cfg_path):
+                # 1. Corrupt file is moved once; repeated load_config() must NOT spam backups
+                cfg_path.write_text("{corrupt", encoding="utf-8")
+                core.load_config()
+                core.load_config()
+                self.assertFalse(cfg_path.exists())
+                self.assertEqual(len(list(tmp_dir.glob("config.json.corrupt.*"))), 1)
+
+                # 2. Failed DPAPI decrypt keeps in-memory key empty while preserving disk blob across save_config()
+                raw = core.copy.deepcopy(core.DEFAULT_CONFIG)
+                raw["providers"]["gemini"]["api_key"] = "dpapi:QUJDREVGRw=="
+                cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+
+                with patch.object(core, "dpapi_decrypt", side_effect=OSError("DPAPI transient error")):
+                    loaded = core.load_config()
+                self.assertEqual(loaded["providers"]["gemini"]["api_key"], "")
+                core.save_config(loaded)
+                saved_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved_disk["providers"]["gemini"]["api_key"], "dpapi:QUJDREVGRw==")
+                self.assertNotIn("_dpapi_preserved", saved_disk["providers"]["gemini"])
+
 
 if __name__ == "__main__":
     unittest.main()

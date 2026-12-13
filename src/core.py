@@ -144,6 +144,15 @@ def _get_kernel32() -> Any:
     k32.CloseHandle.restype = wintypes.BOOL
     k32.LocalFree.argtypes = [wintypes.HLOCAL]
     k32.LocalFree.restype = wintypes.HLOCAL
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
     return k32
 
 
@@ -248,8 +257,13 @@ def _encrypt_config_secrets(cfg: Dict[str, Any]) -> Dict[str, Any]:
         for pkey, pcfg in providers.items():
             if not isinstance(pcfg, dict):
                 continue
+            preserved = str(pcfg.pop("_dpapi_preserved", "") or "")
             raw_key = str(pcfg.get("api_key") or "").strip()
-            if not raw_key or raw_key.startswith(_DPAPI_PREFIX):
+            if not raw_key:
+                if preserved.startswith(_DPAPI_PREFIX):
+                    pcfg["api_key"] = preserved
+                continue
+            if raw_key.startswith(_DPAPI_PREFIX):
                 continue
             if pkey == "openai_compatible" and raw_key.lower() == "ollama":
                 continue
@@ -270,8 +284,10 @@ def _decrypt_config_secrets(cfg: Dict[str, Any]) -> Dict[str, Any]:
             if val.startswith(_DPAPI_PREFIX):
                 try:
                     pcfg["api_key"] = dpapi_decrypt(val)
+                    pcfg.pop("_dpapi_preserved", None)
                 except Exception as exc:
                     logger.error("DPAPI decrypt failed for provider '%s': %s", pkey, exc)
+                    pcfg["_dpapi_preserved"] = val
                     pcfg["api_key"] = ""
     return cfg
 
@@ -387,10 +403,15 @@ def _backup_corrupt_file(path: Path, exc: Exception) -> None:
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     backup = path.with_name(f"{path.name}.corrupt.{stamp}")
     try:
-        shutil.copy2(path, backup)
-        logger.error("Corrupt JSON in %s (%s) — backed up to %s", path.name, exc, backup.name)
-    except Exception as bk_exc:
-        logger.error("Corrupt JSON in %s (%s); backup failed: %s", path.name, exc, bk_exc)
+        # Quarantine (move) once instead of copying so background polling never spams .corrupt.* backups
+        os.replace(path, backup)
+        logger.error("Corrupt JSON in %s (%s) — moved to %s", path.name, exc, backup.name)
+    except Exception:
+        try:
+            shutil.copy2(path, backup)
+            logger.error("Corrupt JSON in %s (%s) — backed up to %s", path.name, exc, backup.name)
+        except Exception as bk_exc:
+            logger.error("Corrupt JSON in %s (%s); backup failed: %s", path.name, exc, bk_exc)
 
 
 def load_config() -> Dict[str, Any]:
@@ -776,8 +797,36 @@ def signal_running_tray_to_stop(wait_sec: float = 2.0) -> None:
         time.sleep(wait_sec)
 
 
+def _get_process_image_name(pid: int) -> str:
+    """Return the lowercase executable basename for a Win32 PID, or '' if inaccessible."""
+    if sys.platform != "win32" or pid <= 0:
+        return ""
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    k32 = _get_kernel32()
+    hproc = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not hproc:
+        return ""
+    try:
+        size = wintypes.DWORD(1024)
+        buf = ctypes.create_unicode_buffer(size.value)
+        if k32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+            return Path(buf.value).name.lower()
+    finally:
+        k32.CloseHandle(hproc)
+    return ""
+
+
+def _is_aimc_window_process(exe_name: str, title: str, is_frozen: bool) -> bool:
+    low = (exe_name or "").strip().lower()
+    if low == "aimailchecker.exe":
+        return True
+    if not is_frozen and low in ("python.exe", "pythonw.exe") and (title or "").startswith(APP_NAME):
+        return True
+    return False
+
+
 def close_other_app_windows(wait_sec: float = 0.5) -> int:
-    """Gracefully send WM_CLOSE to other top-level AIMC GUI windows (Settings / Setup Wizard)."""
+    """Gracefully send WM_CLOSE only to other AIMailChecker GUI processes (never browsers/Explorer/editors)."""
     if sys.platform != "win32":
         return 0
     closed = 0
@@ -796,14 +845,17 @@ def close_other_app_windows(wait_sec: float = 0.5) -> int:
         user32.PostMessageW.restype = wintypes.BOOL
 
         my_pid = os.getpid()
+        is_frozen = bool(getattr(sys, "frozen", False))
         WM_CLOSE = 0x0010
         targets = []
+        pid_exe_cache: Dict[int, str] = {}
 
         @enum_proc_t
         def _cb(hwnd: int, _lparam: int) -> bool:
             pid = wintypes.DWORD(0)
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if int(pid.value) == my_pid:
+            pid_int = int(pid.value)
+            if pid_int == my_pid or pid_int <= 0:
                 return True
             length = user32.GetWindowTextLengthW(hwnd)
             if length <= 0:
@@ -811,7 +863,11 @@ def close_other_app_windows(wait_sec: float = 0.5) -> int:
             buf = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, buf, length + 1)
             title = buf.value or ""
-            if APP_NAME in title:
+            if not title.startswith(APP_NAME):
+                return True
+            if pid_int not in pid_exe_cache:
+                pid_exe_cache[pid_int] = _get_process_image_name(pid_int)
+            if _is_aimc_window_process(pid_exe_cache[pid_int], title, is_frozen):
                 targets.append(hwnd)
             return True
 

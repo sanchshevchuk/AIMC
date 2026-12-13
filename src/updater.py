@@ -121,6 +121,7 @@ def check_for_updates(repo: str = GITHUB_REPO, timeout: int = 12) -> UpdateInfo:
     sha256_url = ""
     asset_name = EXE_ASSET_NAME
     asset_size = 0
+    sha_candidates = []
 
     for asset in data.get("assets") or []:
         name = str(asset.get("name") or "").strip()
@@ -133,7 +134,20 @@ def check_for_updates(repo: str = GITHUB_REPO, timeout: int = 12) -> UpdateInfo:
             asset_name = name
             asset_size = int(asset.get("size") or 0)
         elif low.endswith(".sha256") or "sha256" in low:
+            sha_candidates.append((low, dl))
+
+    expected_sha_name = f"{asset_name.lower()}.sha256"
+    for low, dl in sha_candidates:
+        if low == expected_sha_name:
             sha256_url = dl
+            break
+    if not sha256_url:
+        for low, dl in sha_candidates:
+            if low.endswith(".sha256") and Path(asset_name).stem.lower() in low:
+                sha256_url = dl
+                break
+    if not sha256_url and sha_candidates:
+        sha256_url = next((dl for low, dl in sha_candidates if "sha256sum" in low), sha_candidates[0][1])
 
     return UpdateInfo(
         current_version=__version__,
@@ -149,7 +163,42 @@ def check_for_updates(repo: str = GITHUB_REPO, timeout: int = 12) -> UpdateInfo:
     )
 
 
-def _fetch_expected_sha256(sha256_url: str, timeout: int = 15) -> str:
+def _parse_sha256_for_asset(text: str, asset_name: str = EXE_ASSET_NAME) -> str:
+    """Parse a .sha256 / SHA256SUMS file strictly matching asset_name (fail-closed on ambiguity)."""
+    target = Path(asset_name or EXE_ASSET_NAME).name.lower()
+    named_hashes = []
+    bare_hashes = []
+
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        # GNU coreutils / CertUtil / standard format: "<64-hex>  [*]<filename>"
+        m_gnu = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+)$", line)
+        if m_gnu:
+            fname = Path(m_gnu.group(2).strip().strip('"')).name.lower()
+            named_hashes.append((m_gnu.group(1).lower(), fname))
+            continue
+        # BSD format: "SHA256 (<filename>) = <64-hex>"
+        m_bsd = re.match(r"^SHA256\s*\((.+?)\)\s*=\s*([0-9a-fA-F]{64})$", line, re.IGNORECASE)
+        if m_bsd:
+            fname = Path(m_bsd.group(1).strip().strip('"')).name.lower()
+            named_hashes.append((m_bsd.group(2).lower(), fname))
+            continue
+        if re.fullmatch(r"[0-9a-fA-F]{64}", line):
+            bare_hashes.append(line.lower())
+
+    for digest, fname in named_hashes:
+        if fname == target:
+            return digest
+    if not named_hashes and len(bare_hashes) == 1:
+        return bare_hashes[0]
+    raise RuntimeError(
+        f"Invalid or mismatched SHA-256 checksum for '{asset_name}' in release asset — update aborted."
+    )
+
+
+def _fetch_expected_sha256(sha256_url: str, asset_name: str = EXE_ASSET_NAME, timeout: int = 15) -> str:
     if not sha256_url:
         raise RuntimeError("Release is missing a SHA-256 checksum asset — update aborted.")
     _assert_trusted_github_url(sha256_url)
@@ -162,10 +211,7 @@ def _fetch_expected_sha256(sha256_url: str, timeout: int = 15) -> str:
         _assert_trusted_github_url(resp.url)
     if resp.status_code != 200:
         raise RuntimeError(f"Failed to download SHA-256 checksum (HTTP {resp.status_code}) — update aborted.")
-    m = re.search(r"\b([0-9a-fA-F]{64})\b", resp.text)
-    if not m:
-        raise RuntimeError("Invalid SHA-256 checksum format in release asset — update aborted.")
-    return m.group(1).lower()
+    return _parse_sha256_for_asset(resp.text, asset_name=asset_name)
 
 
 def _download_binary(
@@ -323,7 +369,7 @@ def download_and_launch_update(
     current_exe = Path(sys.executable).resolve()
     staged_exe = current_exe.with_name(current_exe.name + ".new")
 
-    expected_sha = _fetch_expected_sha256(info.sha256_url)
+    expected_sha = _fetch_expected_sha256(info.sha256_url, asset_name=info.asset_name)
     try:
         actual_sha, actual_size = _download_binary(info.download_url, staged_exe, progress_cb=progress_cb)
         _validate_exe(staged_exe, expected_sha, actual_sha, expected_size=info.asset_size, actual_size=actual_size)

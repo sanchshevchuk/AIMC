@@ -306,6 +306,91 @@ class TestAISecurityAndReliability(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(sleeps, [7])
 
+    def test_subject_redaction_before_cloud_ai(self) -> None:
+        msg = _make_email(
+            1,
+            subject="Your verification code: 482910 (IBAN UA213223130000026007233566001)",
+            body="Regular body text",
+        )
+        redacted_prompt = ai._format_emails_for_prompt([msg], redact=True)
+        self.assertNotIn("482910", redacted_prompt)
+        self.assertNotIn("UA213223130000026007233566001", redacted_prompt)
+        self.assertIn("[REDACTED-OTP]", redacted_prompt)
+        self.assertIn("[REDACTED-IBAN]", redacted_prompt)
+
+        local_prompt = ai._format_emails_for_prompt([msg], redact=False)
+        self.assertIn("482910", local_prompt)
+
+    def test_chunk_superseding_preserves_unresolved_urgent_and_allows_resolved(self) -> None:
+        base_dt = datetime.datetime(2026, 12, 13, 8, 0)
+        emails = []
+        # 22 emails: chunk 1 (oldest 20) contains urgent CONV_UNRESOLVED & invoice CONV_RESOLVED;
+        # chunk 2 (newest 2) contains an unhandled FYI in CONV_UNRESOLVED and a replied follow-up in CONV_RESOLVED.
+        for i in range(1, 21):
+            m = _make_email(i, subject=f"Msg {i}", conv_id=f"CONV_{i}")
+            m.received_time = base_dt + datetime.timedelta(minutes=i)
+            emails.append(m)
+        emails[0].subject = "Critical deadline today"
+        emails[0].conversation_id = "CONV_UNRESOLVED"
+        emails[1].subject = "Invoice #500"
+        emails[1].conversation_id = "CONV_RESOLVED"
+
+        m_fyi_unhandled = _make_email(21, subject="RE: Critical deadline today", conv_id="CONV_UNRESOLVED", replied=False)
+        m_fyi_unhandled.received_time = base_dt + datetime.timedelta(minutes=30)
+        m_replied = _make_email(22, subject="RE: Invoice #500", conv_id="CONV_RESOLVED", replied=True)
+        m_replied.received_time = base_dt + datetime.timedelta(minutes=31)
+        emails.extend([m_fyi_unhandled, m_replied])
+
+        chunk1_res = {
+            "overall_summary": "c1",
+            "urgent": [{"email_index": 1, "summary": "Action needed today"}],
+            "invoices": [{"email_index": 2, "summary": "Unpaid invoice #500", "amount": "100 EUR", "due_date": ""}],
+            "important": [],
+            "fyi": [],
+            "skipped_count": 18,
+        }
+        chunk2_res = {
+            "overall_summary": "c2",
+            "urgent": [],
+            "invoices": [],
+            "important": [],
+            "fyi": [
+                {"email_index": 1, "summary": "Colleague added minor note"},
+                {"email_index": 2, "summary": "Replied and confirmed payment"},
+            ],
+            "skipped_count": 0,
+        }
+        with patch.object(ai, "analyze_emails", side_effect=[(chunk1_res, "m"), (chunk2_res, "m")]):
+            merged, _ = ai._analyze_and_enrich(emails, core.DEFAULT_CONFIG, core._empty_state(), offline_preview=False)
+
+        # Unresolved urgent thread MUST stay in urgent (not buried by an unhandled FYI)
+        self.assertEqual([it["subject"] for it in merged["urgent"]], ["Critical deadline today"])
+        # Replied invoice thread IS allowed to supersede into fyi
+        self.assertEqual(merged["invoices"], [])
+        self.assertEqual([it["subject"] for it in merged["fyi"]], ["RE: Invoice #500"])
+
+    def test_effective_lookback_hours_and_digest_coverage_note(self) -> None:
+        now = 1_700_000_000.0
+        # Normal 10h gap -> stays 24h
+        self.assertEqual(ai._effective_lookback_hours(24, now - 10 * 3600, ignore_seen=False, now_ts=now), 24)
+        # Weekend 64h gap -> extends to 64h
+        self.assertEqual(ai._effective_lookback_hours(24, now - 64 * 3600, ignore_seen=False, now_ts=now), 64)
+        # 2-week gap -> capped at 96h
+        self.assertEqual(ai._effective_lookback_hours(24, now - 300 * 3600, ignore_seen=False, now_ts=now), 96)
+        # ignore_seen=True -> strictly honors configured 24h
+        self.assertEqual(ai._effective_lookback_hours(24, now - 64 * 3600, ignore_seen=True, now_ts=now), 24)
+
+        from src.outlook import build_digest_email
+
+        base_stats = {"stores_checked": 1, "store_names": ["work@example.com"], "collected": 5, "skipped_bulk": 0, "skipped_sender": 0}
+        clean_analysis = {"overall_summary": "ok", "urgent": [], "invoices": [], "important": [], "fyi": [], "skipped_count": 0, "unaccounted_count": 0}
+        _, html_clean = build_digest_email(clean_analysis, base_stats, "gemini / flash", 24, lang="uk")
+        self.assertNotIn("не класифіковано ШІ", html_clean)
+
+        gap_analysis = dict(clean_analysis, unaccounted_count=3)
+        _, html_gap = build_digest_email(gap_analysis, base_stats, "gemini / flash", 24, lang="uk")
+        self.assertIn("3 лист(ів) не класифіковано ШІ", html_gap)
+
 
 if __name__ == "__main__":
     unittest.main()
