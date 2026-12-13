@@ -890,11 +890,12 @@ def install_per_user(
                 pass
 
     is_frozen = bool(getattr(sys, "frozen", False))
-    _report(10, "Зупинка попереднього фонового процесу...")
+    use_uk = str(language or "").strip().lower() == "uk"
+    _report(10, "Зупинка попереднього фонового процесу..." if use_uk else "Stopping previous background process...")
     signal_running_tray_to_stop(wait_sec=1.5)
     close_other_app_windows(wait_sec=0.4)
 
-    _report(30, "Копіювання файлів програми та іконок...")
+    _report(30, "Копіювання файлів програми та іконок..." if use_uk else "Copying application files and icons...")
     if is_frozen:
         install_dir = get_per_user_install_dir()
         install_dir.mkdir(parents=True, exist_ok=True)
@@ -920,10 +921,15 @@ def install_per_user(
     app_ico_str = str(app_ico) if app_ico.exists() else exe
     uninst_ico_str = str(uninst_ico) if uninst_ico.exists() else app_ico_str
 
-    _report(55, "Реєстрація протоколу aimail://...")
+    _report(55, "Реєстрація протоколу aimail://..." if use_uk else "Registering aimail:// protocol...")
     _register_protocol_cmd(_join_cmd(exe, base_args, '--open "%1"'), include_trust=include_trust)
 
-    _report(72, "Створення ярликів «Пуск» і запису в «Програмах та засобах»...")
+    _report(
+        72,
+        "Створення ярликів «Пуск» і запису в «Програмах та засобах»..."
+        if use_uk
+        else "Creating Start Menu shortcuts & Installed Apps entry...",
+    )
     uninstall_cmd = _join_cmd(exe, base_args, "--uninstall")
     quiet_uninstall_cmd = _join_cmd(exe, base_args, "--uninstall --quiet")
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, UNINSTALL_REG_KEY) as key:
@@ -965,7 +971,7 @@ def install_per_user(
         uninst_ico_str,
     )
 
-    _report(90, "Налаштування автозапуску Windows...")
+    _report(90, "Налаштування автозапуску Windows..." if use_uk else "Configuring Windows autostart...")
     if enable_autostart:
         set_windows_autostart(True, f'"{exe}" {base_args}'.strip())
     else:
@@ -1013,7 +1019,12 @@ def install_per_user(
     except Exception as exc:
         logger.warning("Failed to write config.json during install: %s", exc)
 
-    _report(100, f"{APP_NAME} v{__version__} успішно встановлено!")
+    _report(
+        100,
+        f"{APP_NAME} v{__version__} успішно встановлено!"
+        if use_uk
+        else f"{APP_NAME} v{__version__} installed successfully!",
+    )
 
     if not quiet:
         msg = (

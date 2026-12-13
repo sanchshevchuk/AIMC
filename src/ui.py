@@ -244,6 +244,12 @@ def _install_clipboard_bindings(
             return None
         if event.state & 0x00020000:
             return None
+        # On Latin keyboard layouts (EN/DE/PL/FR/ES/IT/PT/TR), Tk's class-level
+        # <<Paste>> / <<Copy>> / <<Cut>> / <<SelectAll>> already ran before bind_all.
+        # Skipping here prevents double-pasting on Ctrl+V while keeping Cyrillic layouts working.
+        keysym = (getattr(event, "keysym", "") or "").lower()
+        if keysym in ("v", "c", "x", "a") and not (event.state & 0x0001):
+            return None
         code = getattr(event, "keycode", 0)
         if code == 86:  # V
             _paste_into(widget)
@@ -1546,112 +1552,9 @@ class SettingsWindow:
             self.api_key_entry.focus_set()
             self.api_key_entry.icursor("end")
 
-    def _rebuild_ctx_menu(self) -> None:
-        self._ctx_menu.delete(0, "end")
-        self._ctx_menu.add_command(label=self._t("ctx_cut"), command=lambda: self._ctx_action("cut"))
-        self._ctx_menu.add_command(label=self._t("ctx_copy"), command=lambda: self._ctx_action("copy"))
-        self._ctx_menu.add_command(label=self._t("ctx_paste"), command=lambda: self._ctx_action("paste"))
-        self._ctx_menu.add_separator()
-        self._ctx_menu.add_command(label=self._t("ctx_select_all"), command=lambda: self._ctx_action("select_all"))
-
     def _install_clipboard_helpers(self) -> None:
         """Enable Ctrl+C/V/X/A regardless of keyboard layout (UK/EN/RU/etc.) + right-click menu."""
-        self._ctx_menu = tk.Menu(self.root, tearoff=0)
-        self._ctx_widget: Optional[tk.Misc] = None
-        self._rebuild_ctx_menu()
-
-        self.root.bind_all("<Control-KeyPress>", self._on_ctrl_key, add="+")
-        self.root.bind_all("<Button-3>", self._on_context_menu, add="+")
-
-    def _is_editable(self, widget: tk.Misc) -> bool:
-        try:
-            st = str(widget.cget("state"))
-            return st not in ("disabled", "readonly")
-        except Exception:
-            return True
-
-    def _paste_into_widget(self, widget: tk.Misc) -> None:
-        if not self._is_editable(widget):
-            return
-        try:
-            text = self.root.clipboard_get()
-        except tk.TclError:
-            return
-        if isinstance(widget, (tk.Entry, ttk.Entry)):
-            clean = str(text).replace("\r", "").replace("\n", "").strip()
-            try:
-                if widget.selection_present():
-                    widget.delete("sel.first", "sel.last")
-            except tk.TclError:
-                pass
-            widget.insert("insert", clean)
-        elif isinstance(widget, tk.Text):
-            try:
-                widget.delete("sel.first", "sel.last")
-            except tk.TclError:
-                pass
-            widget.insert("insert", str(text))
-
-    def _select_all_widget(self, widget: tk.Misc) -> None:
-        if isinstance(widget, (tk.Entry, ttk.Entry)):
-            widget.selection_range(0, "end")
-            widget.icursor("end")
-        elif isinstance(widget, tk.Text):
-            widget.tag_add("sel", "1.0", "end-1c")
-            widget.mark_set("insert", "end-1c")
-
-    def _on_ctrl_key(self, event: Any) -> Optional[str]:
-        widget = event.widget
-        if not isinstance(widget, (tk.Entry, ttk.Entry, tk.Text)):
-            return None
-        # Ignore AltGr combinations
-        if event.state & 0x00020000:
-            return None
-        code = getattr(event, "keycode", 0)
-        if code == 86:  # V
-            self._paste_into_widget(widget)
-            return "break"
-        if code == 67:  # C
-            widget.event_generate("<<Copy>>")
-            return "break"
-        if code == 88:  # X
-            if self._is_editable(widget):
-                widget.event_generate("<<Cut>>")
-            return "break"
-        if code == 65:  # A
-            self._select_all_widget(widget)
-            return "break"
-        return None
-
-    def _on_context_menu(self, event: Any) -> None:
-        widget = event.widget
-        if not isinstance(widget, (tk.Entry, ttk.Entry, tk.Text)):
-            return
-        self._ctx_widget = widget
-        try:
-            widget.focus_set()
-        except Exception:
-            pass
-        editable = self._is_editable(widget)
-        self._ctx_menu.entryconfigure(0, state="normal" if editable else "disabled")
-        self._ctx_menu.entryconfigure(2, state="normal" if editable else "disabled")
-        try:
-            self._ctx_menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            self._ctx_menu.grab_release()
-
-    def _ctx_action(self, action: str) -> None:
-        w = self._ctx_widget
-        if w is None:
-            return
-        if action == "paste":
-            self._paste_into_widget(w)
-        elif action == "copy":
-            w.event_generate("<<Copy>>")
-        elif action == "cut" and self._is_editable(w):
-            w.event_generate("<<Cut>>")
-        elif action == "select_all":
-            self._select_all_widget(w)
+        self._ctx_menu, self._rebuild_ctx_menu = _install_clipboard_bindings(self.root, lambda k: self._t(k))
 
     def _open_provider_api_page(self) -> None:
         url = PROVIDER_API_URLS.get(self._current_provider, PROVIDER_API_URLS["gemini"])

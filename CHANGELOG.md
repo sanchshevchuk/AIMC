@@ -5,6 +5,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.7.4] — 2026-12-13
+
+### Fixed
+- **Ctrl+V Double-Paste on Latin Keyboard Layouts (`src/ui.py`):** Fixed `_install_clipboard_bindings()` so Tk's built-in class-level `<<Paste>>`/`<<Copy>>`/`<<Cut>>`/`<<SelectAll>>` handles Latin layouts once without being pasted a second time by `bind_all("<Control-KeyPress>")`, while preserving full `Ctrl+C/V/X/A` support on Cyrillic/non-Latin layouts. Unified `SettingsWindow` and `SetupWizardWindow` on the same shared clipboard helper.
+- **Installer Progress Localization (`src/core.py`):** Matched `install_per_user()` progress step messages to the installer's detected OS/saved language (Ukrainian on `uk`, English on other locales).
+
+---
+
 ## [0.7.3] — 2026-12-13
 
 ### Added
