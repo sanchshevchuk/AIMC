@@ -9,7 +9,9 @@ from src import APP_NAME, __version__
 from src.ai import run_check, test_connection
 from src.core import (
     get_log_dir,
+    get_per_user_install_dir,
     install_per_user,
+    is_running_from_uninstalled_exe,
     load_config,
     register_url_protocol,
     resolve_email_link,
@@ -19,7 +21,12 @@ from src.outlook import list_stores, open_email_in_outlook
 
 
 def setup_logging(verbose: bool = False) -> None:
-    log_file = get_log_dir() / "ai_mail_checker.log"
+    if is_running_from_uninstalled_exe():
+        log_dir = get_per_user_install_dir() / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_file = log_dir / "ai_mail_checker.log"
+    else:
+        log_file = get_log_dir() / "ai_mail_checker.log"
     handlers = [
         RotatingFileHandler(log_file, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8")
     ]
@@ -83,12 +90,12 @@ def main() -> int:
         return _handle_open_url(args.open_url)
 
     if args.install:
-        from src.ui import open_settings_window
+        if args.quiet:
+            install_per_user(enable_autostart=True, quiet=True)
+            return 0
+        from src.ui import run_installer_wizard
 
-        install_per_user(enable_autostart=True, quiet=args.quiet)
-        if not args.quiet:
-            open_settings_window()
-        return 0
+        return 0 if run_installer_wizard() else 1
 
     if args.uninstall:
         return 0 if uninstall_per_user(quiet=args.quiet) else 1
@@ -129,6 +136,12 @@ def main() -> int:
         res = run_check(ignore_seen=args.all, offline_preview=args.offline_preview, skip_if_empty=False)
         print(res.get("message", "Done"))
         return 0 if res.get("ok") else 1
+
+    # If user double-clicked a downloaded AIMailChecker.exe outside the install folder, launch the Installer Wizard
+    if is_running_from_uninstalled_exe() and not args.just_updated:
+        from src.ui import run_installer_wizard
+
+        return 0 if run_installer_wizard() else 1
 
     from src.ui import TrayMonitor
 

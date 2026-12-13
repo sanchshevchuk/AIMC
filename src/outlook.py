@@ -13,6 +13,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import pythoncom
 import win32com.client
 
+from .i18n import URGENT_SUBJ_RE, format_days, get_digest_locale, normalize_lang_code
+
 logger = logging.getLogger(__name__)
 
 OL_FOLDER_SENT = 5
@@ -658,7 +660,7 @@ def _target_stores_for_digest(
         return []
 
 
-_URGENT_SUBJ_RE = re.compile(r"терм[іи?]нових\s*:\s*([1-9]\d*)", re.IGNORECASE)
+_URGENT_SUBJ_RE = URGENT_SUBJ_RE
 
 
 def get_unread_digest_status(
@@ -744,7 +746,7 @@ def _esc(val: Any) -> str:
 
 
 DUE_PREFIX_RE = re.compile(
-    r"^(?:оплатити\s+до|оплатить\s+до|термін\s+оплати|срок\s+оплаты|due\s+date|due\s+by|pay\s+by|due|до)\s*[:\-–—]?\s*",
+    r"^(?:оплатити\s+до|оплатить\s+до|термін\s+оплати|срок\s+оплаты|due\s+date|due\s+by|pay\s+by|due|до|fällig\s+am|fällig|termin\s+płatności|termin|vence|échéance|scadenza|vencimento|son\s+tarih)\s*[:\-–—]?\s*",
     re.IGNORECASE,
 )
 
@@ -756,7 +758,11 @@ def _clean_due_date(raw: Any) -> str:
         if cleaned == text:
             break
         text = cleaned
-    if text.lower() in ("не вказано", "не указано", "n/a", "none", "-", "—", ""):
+    if text.lower() in (
+        "не вказано", "не указано", "not specified", "nie podano", "nicht angegeben",
+        "no indicado", "non précisé", "non indicato", "não informado", "belirtilmedi",
+        "n/a", "none", "-", "—", "",
+    ):
         return ""
     return text
 
@@ -805,19 +811,7 @@ def _parse_dmy(text: str) -> Optional[datetime.date]:
         return None
 
 
-def _days_uk(n: int) -> str:
-    mod100 = n % 100
-    mod10 = n % 10
-    if 11 <= mod100 <= 14:
-        return f"{n} днів"
-    if mod10 == 1:
-        return f"{n} день"
-    if 2 <= mod10 <= 4:
-        return f"{n} дні"
-    return f"{n} днів"
-
-
-def _reply_badge(status: str, received: str = "") -> str:
+def _reply_badge(status: str, received: str = "", lang: str = "uk") -> str:
     low = (status or "").lower()
     if not low or "без" in low or "no" in low:
         return ""
@@ -826,17 +820,19 @@ def _reply_badge(status: str, received: str = "") -> str:
     if not (is_fwd or is_rep):
         return ""
 
-    action_word = "Переслано" if is_fwd else "Відповідь"
+    loc = get_digest_locale(lang)
     reply_date = _parse_dmy(status)
     recv_date = _parse_dmy(received)
     if reply_date is not None and recv_date is not None:
         delta = (reply_date - recv_date).days
         if delta <= 0:
-            label = f"{action_word} того ж дня"
+            label = loc["forwarded_same_day"] if is_fwd else loc["replied_same_day"]
         else:
-            label = f"{action_word} через {_days_uk(delta)}"
+            days_str = format_days(lang, delta)
+            tmpl = loc["forwarded_in_days"] if is_fwd else loc["replied_in_days"]
+            label = tmpl.format(days=days_str)
     else:
-        label = "Переслано" if is_fwd else "Є відповідь"
+        label = loc["forwarded_short"] if is_fwd else loc["replied_short"]
 
     if is_fwd:
         return _tag(label, "#F1F5F9", "#334155", bold=False, border="#CBD5E1")
@@ -868,14 +864,16 @@ def _mailbox_block_header(
     important_cnt: int,
     fyi_cnt: int,
     scanned_cnt: Optional[int] = None,
+    lang: str = "uk",
 ) -> str:
+    loc = get_digest_locale(lang)
     has_items = any((urgent_cnt, invoice_cnt, important_cnt, fyi_cnt))
     right_cell = ""
     if not has_items:
         empty_txt = (
-            f"Важливих не виявлено (переглянуто: {scanned_cnt})"
+            loc["empty_mailbox_scanned"].format(n=scanned_cnt)
             if scanned_cnt is not None
-            else "Важливих не виявлено"
+            else loc["empty_mailbox"]
         )
         right_cell = (
             f'<td width="48%" align="right" valign="middle" '
@@ -931,18 +929,20 @@ def _render_cards(
     items: List[Dict[str, Any]],
     accent_color: str,
     is_invoice: bool = False,
+    lang: str = "uk",
 ) -> str:
     if not items:
         return ""
+    loc = get_digest_locale(lang)
     blocks: List[str] = []
     for idx, item in enumerate(items):
         sender = _style_emails(item.get("sender", ""), C_TEXT)
-        subject = _esc(item.get("subject", "(Без теми)"))
+        subject = _esc(item.get("subject") or loc["no_subject"])
         received_raw = str(item.get("received") or "")
         received = _esc(received_raw)
         recap = _esc(item.get("summary") or item.get("action") or item.get("reason") or "")
         open_url = str(item.get("open_url") or "")
-        badge = _reply_badge(str(item.get("reply_status") or ""), received_raw)
+        badge = _reply_badge(str(item.get("reply_status") or ""), received_raw, lang=lang)
 
         subject_html = (
             f'<a href="{_esc(open_url)}" style="font-family:{FONT};font-size:13.5px;font-weight:bold;color:{C_BRAND_NAVY};text-decoration:none;">'
@@ -962,23 +962,29 @@ def _render_cards(
         if is_invoice:
             amount_raw = _esc(item.get("amount", ""))
             has_amount = bool(
-                amount_raw and amount_raw.lower() not in ("не вказано", "не указано", "n/a", "none", "-", "—", "")
+                amount_raw
+                and amount_raw.lower()
+                not in (
+                    "не вказано", "не указано", "not specified", "nie podano", "nicht angegeben",
+                    "no indicado", "non précisé", "non indicato", "não informado", "belirtilmedi",
+                    "n/a", "none", "-", "—", "",
+                )
             )
             due_date = _esc(_clean_due_date(item.get("due_date", "")))
             if has_amount or due_date:
-                amt_val = amount_raw if has_amount else "Не вказано"
-                due_val = due_date if due_date else "Уточнити"
+                amt_val = amount_raw if has_amount else loc["not_specified"]
+                due_val = due_date if due_date else loc["check_invoice"]
                 due_color = C_IMPORTANT_INK if due_date else C_MUTED
                 inner_rows.append(
                     f"""<tr><td style="padding-top:6px;font-family:{FONT};">
                       <table width="100%" cellpadding="0" cellspacing="0" border="0" style="table-layout:fixed;border-collapse:collapse;border:1px solid #CBE1F5;">
                         <tr>
                           <td width="55%" bgcolor="{C_INVOICE_BG}" style="background-color:{C_INVOICE_BG};padding:5px 10px;border-right:1px solid #CBE1F5;font-family:{FONT};font-size:12px;word-wrap:break-word;">
-                            <span style="font-family:{FONT};font-size:10px;font-weight:bold;color:{C_INVOICE_INK};letter-spacing:0.4px;text-transform:uppercase;">Сума:</span>&nbsp;
+                            <span style="font-family:{FONT};font-size:10px;font-weight:bold;color:{C_INVOICE_INK};letter-spacing:0.4px;text-transform:uppercase;">{loc["amount_label"]}</span>&nbsp;
                             <span style="font-family:{FONT};font-size:13px;font-weight:bold;color:{C_BRAND_NAVY};">{amt_val}</span>
                           </td>
                           <td width="45%" bgcolor="#F8FBFF" style="background-color:#F8FBFF;padding:5px 10px;font-family:{FONT};font-size:12px;word-wrap:break-word;">
-                            <span style="font-family:{FONT};font-size:10px;font-weight:bold;color:{C_MUTED};letter-spacing:0.4px;text-transform:uppercase;">До:</span>&nbsp;
+                            <span style="font-family:{FONT};font-size:10px;font-weight:bold;color:{C_MUTED};letter-spacing:0.4px;text-transform:uppercase;">{loc["due_label"]}</span>&nbsp;
                             <span style="font-family:{FONT};font-size:12px;font-weight:bold;color:{due_color};">{due_val}</span>
                           </td>
                         </tr>
@@ -998,7 +1004,7 @@ def _render_cards(
             )
             inner_rows.append(
                 f'<tr><td style="padding-top:5px;font-family:{FONT};font-size:11px;color:{C_MUTED};line-height:1.6;word-wrap:break-word;">'
-                f'<span style="font-family:{FONT};font-size:10px;font-weight:bold;color:{C_MUTED};text-transform:uppercase;">Файли:</span>&nbsp;{att_chips}</td></tr>'
+                f'<span style="font-family:{FONT};font-size:10px;font-weight:bold;color:{C_MUTED};text-transform:uppercase;">{loc["files_label"]}</span>&nbsp;{att_chips}</td></tr>'
             )
 
         blocks.append(
@@ -1019,9 +1025,10 @@ def _render_cards(
     return "\n".join(blocks)
 
 
-def _render_fyi_table(items: List[Dict[str, Any]]) -> str:
+def _render_fyi_table(items: List[Dict[str, Any]], lang: str = "uk") -> str:
     if not items:
         return ""
+    loc = get_digest_locale(lang)
     trs: List[str] = []
     for idx, item in enumerate(items):
         row_bg = "#FFFFFF" if idx % 2 == 0 else "#FAFBFD"
@@ -1034,7 +1041,7 @@ def _render_fyi_table(items: List[Dict[str, Any]]) -> str:
             if open_url
             else f'<b style="font-family:{FONT};color:{C_INK};">{subj}</b>'
         )
-        badge_html = _reply_badge(str(item.get("reply_status") or ""), received_raw)
+        badge_html = _reply_badge(str(item.get("reply_status") or ""), received_raw, lang=lang)
         status_html = f'<div style="padding-top:3px;">{badge_html}</div>' if badge_html else ""
         border_b = "" if idx == len(items) - 1 else f"border-bottom:1px solid {C_DIVIDER};"
         trs.append(
@@ -1051,8 +1058,8 @@ def _render_fyi_table(items: List[Dict[str, Any]]) -> str:
     return f"""
     <table width="100%" cellpadding="0" cellspacing="0" border="0" style="table-layout:fixed;border-collapse:collapse;border:1px solid {C_CARD_BORDER};background-color:#FFFFFF;">
       <tr>
-        <th bgcolor="#F4F7FA" align="left" width="30%" style="background-color:#F4F7FA;padding:6px 9px;font-family:{FONT};font-size:10px;font-weight:bold;color:#475569;letter-spacing:0.4px;text-transform:uppercase;border-bottom:1px solid {C_CARD_BORDER};">Відправник</th>
-        <th bgcolor="#F4F7FA" align="left" style="background-color:#F4F7FA;padding:6px 9px;font-family:{FONT};font-size:10px;font-weight:bold;color:#475569;letter-spacing:0.4px;text-transform:uppercase;border-bottom:1px solid {C_CARD_BORDER};">Тема та суть</th>
+        <th bgcolor="#F4F7FA" align="left" width="30%" style="background-color:#F4F7FA;padding:6px 9px;font-family:{FONT};font-size:10px;font-weight:bold;color:#475569;letter-spacing:0.4px;text-transform:uppercase;border-bottom:1px solid {C_CARD_BORDER};">{loc["col_sender"]}</th>
+        <th bgcolor="#F4F7FA" align="left" style="background-color:#F4F7FA;padding:6px 9px;font-family:{FONT};font-size:10px;font-weight:bold;color:#475569;letter-spacing:0.4px;text-transform:uppercase;border-bottom:1px solid {C_CARD_BORDER};">{loc["col_subject_summary"]}</th>
       </tr>
       {''.join(trs)}
     </table>
@@ -1064,27 +1071,29 @@ def _render_category_sections(
     invoices: List[Dict[str, Any]],
     important: List[Dict[str, Any]],
     fyi: List[Dict[str, Any]],
+    lang: str = "uk",
 ) -> List[str]:
+    loc = get_digest_locale(lang)
     parts: List[str] = []
     if urgent:
         parts.append(
-            _section_header("Терміново та дедлайни", len(urgent), C_URGENT, C_URGENT_BG, C_URGENT_INK)
-            + _render_cards(urgent, C_URGENT)
+            _section_header(loc["sec_urgent"], len(urgent), C_URGENT, C_URGENT_BG, C_URGENT_INK)
+            + _render_cards(urgent, C_URGENT, lang=lang)
         )
     if important:
         parts.append(
-            _section_header("Потребують уваги", len(important), C_IMPORTANT, C_IMPORTANT_BG, C_IMPORTANT_INK)
-            + _render_cards(important, C_IMPORTANT)
+            _section_header(loc["sec_important"], len(important), C_IMPORTANT, C_IMPORTANT_BG, C_IMPORTANT_INK)
+            + _render_cards(important, C_IMPORTANT, lang=lang)
         )
     if invoices:
         parts.append(
-            _section_header("Рахунки та оплати", len(invoices), C_INVOICE, C_INVOICE_BG, C_INVOICE_INK)
-            + _render_cards(invoices, C_INVOICE, is_invoice=True)
+            _section_header(loc["sec_invoices"], len(invoices), C_INVOICE, C_INVOICE_BG, C_INVOICE_INK)
+            + _render_cards(invoices, C_INVOICE, is_invoice=True, lang=lang)
         )
     if fyi:
         parts.append(
-            _section_header("До відома", len(fyi), C_FYI, C_FYI_BG, C_FYI_INK)
-            + _render_fyi_table(fyi)
+            _section_header(loc["sec_fyi"], len(fyi), C_FYI, C_FYI_BG, C_FYI_INK)
+            + _render_fyi_table(fyi, lang=lang)
         )
     return parts
 
@@ -1095,7 +1104,10 @@ def build_digest_email(
     provider_label: str,
     lookback_hours: int,
     mailbox_label: str = "",
+    lang: str = "uk",
 ) -> Tuple[str, str]:
+    lang = normalize_lang_code(lang)
+    loc = get_digest_locale(lang)
     now_str = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
     urgent = analysis.get("urgent") or []
     invoices = analysis.get("invoices") or []
@@ -1125,10 +1137,10 @@ def build_digest_email(
     else:
         single_mailbox, multi_mailbox = "", False
 
-    subj_parts = [f"Термінових: {len(urgent)}"]
+    subj_parts = [f"{loc['subj_urgent']}: {len(urgent)}"]
     if invoices:
-        subj_parts.append(f"Рахунків: {len(invoices)}")
-    subj_parts.append(f"Важливих: {len(important)}")
+        subj_parts.append(f"{loc['subj_invoices']}: {len(invoices)}")
+    subj_parts.append(f"{loc['subj_important']}: {len(important)}")
     scope_tag = f" [{single_mailbox}]" if single_mailbox else ""
     subject = f"{DIGEST_SUBJECT_PREFIX}{scope_tag} {now_str} — " + ", ".join(subj_parts)
 
@@ -1139,25 +1151,25 @@ def build_digest_email(
             grouped[sname] = {"urgent": [], "invoices": [], "important": [], "fyi": []}
         for key, items in (("urgent", urgent), ("invoices", invoices), ("important", important), ("fyi", fyi)):
             for it in items:
-                mb = str(it.get("mailbox") or "Інша скринька").strip()
+                mb = str(it.get("mailbox") or loc["other_mailbox"]).strip()
                 grouped.setdefault(mb, {"urgent": [], "invoices": [], "important": [], "fyi": []})[key].append(it)
         per_store_counts = stats.get("per_store_counts") or {}
         for mb_name, mb_data in grouped.items():
             u, inv, imp, fl = mb_data["urgent"], mb_data["invoices"], mb_data["important"], mb_data["fyi"]
             scanned_n = per_store_counts.get(mb_name)
             sections.append(
-                _mailbox_block_header(mb_name, len(u), len(inv), len(imp), len(fl), scanned_cnt=scanned_n)
-                + "".join(_render_category_sections(u, inv, imp, fl))
+                _mailbox_block_header(mb_name, len(u), len(inv), len(imp), len(fl), scanned_cnt=scanned_n, lang=lang)
+                + "".join(_render_category_sections(u, inv, imp, fl, lang=lang))
             )
     else:
-        sections = _render_category_sections(urgent, invoices, important, fyi)
+        sections = _render_category_sections(urgent, invoices, important, fyi, lang=lang)
 
     if not sections:
         sections.append(
             _spacer(12)
             + f'<table width="100%" cellpadding="0" cellspacing="0" border="0" style="table-layout:fixed;border-collapse:collapse;">'
             f'<tr><td bgcolor="#FFFFFF" style="background-color:#FFFFFF;border:1px solid {C_CARD_BORDER};padding:14px 16px;'
-            f'font-family:{FONT};font-size:13px;color:{C_TEXT};">Термінових листів, рахунків або важливих запитів за цей період не виявлено.</td></tr></table>'
+            f'font-family:{FONT};font-size:13px;color:{C_TEXT};">{loc["empty_digest"]}</td></tr></table>'
         )
 
     header_mb_html = (
@@ -1175,7 +1187,7 @@ def build_digest_email(
           <tr>
             <td width="3" bgcolor="{C_BRAND_ACCENT}" style="background-color:{C_BRAND_ACCENT};font-size:1px;line-height:1px;">&nbsp;</td>
             <td bgcolor="{C_INVOICE_BG}" style="background-color:{C_INVOICE_BG};padding:8px 11px;font-family:{FONT};font-size:12px;color:{C_INK};line-height:1.45;word-wrap:break-word;overflow-wrap:break-word;">
-              <span style="font-family:{FONT};font-size:10px;font-weight:bold;color:{C_INVOICE_INK};letter-spacing:0.5px;text-transform:uppercase;">Підсумок:</span>&nbsp;{summary_text}
+              <span style="font-family:{FONT};font-size:10px;font-weight:bold;color:{C_INVOICE_INK};letter-spacing:0.5px;text-transform:uppercase;">{loc["summary_label"]}</span>&nbsp;{summary_text}
             </td>
           </tr>
         </table>"""
@@ -1183,7 +1195,11 @@ def build_digest_email(
         else ""
     )
 
-    stores_meta = f"Скриньок: {stats.get('stores_checked', 1)}" if multi_mailbox else f"Переглянуто: {total_scanned}"
+    stores_meta = (
+        loc["mailboxes_meta"].format(n=stats.get("stores_checked", 1))
+        if multi_mailbox
+        else loc["scanned_meta"].format(n=total_scanned)
+    )
     html_body = f"""<!DOCTYPE html>
 <html>
 <head><meta charset="utf-8">
@@ -1205,7 +1221,7 @@ def build_digest_email(
             <td width="120" align="right" valign="middle" style="font-family:{FONT};font-size:10px;font-weight:bold;color:#7DD3FC;letter-spacing:0.6px;text-transform:uppercase;">AI Mail Checker</td>
           </tr>
           <tr>
-            <td colspan="2" style="font-family:{FONT};font-size:11px;color:#CBD5E1;padding-top:3px;word-wrap:break-word;">{now_str} &nbsp;&middot;&nbsp; {lookback_hours} год. &nbsp;&middot;&nbsp; {stores_meta} &nbsp;&middot;&nbsp; {_esc(provider_label)}</td>
+            <td colspan="2" style="font-family:{FONT};font-size:11px;color:#CBD5E1;padding-top:3px;word-wrap:break-word;">{now_str} &nbsp;&middot;&nbsp; {lookback_hours} {loc["hours_short"]} &nbsp;&middot;&nbsp; {stores_meta} &nbsp;&middot;&nbsp; {_esc(provider_label)}</td>
           </tr>
         </table>
       </td>
@@ -1214,10 +1230,10 @@ def build_digest_email(
       <td bgcolor="#FFFFFF" style="background-color:#FFFFFF;border-bottom:1px solid {C_CARD_BORDER};padding:0;">
         <table width="100%" cellpadding="0" cellspacing="0" border="0" style="table-layout:fixed;border-collapse:collapse;">
           <tr>
-            {_kpi_cell("Термінові", str(len(urgent)), C_URGENT if urgent else C_MUTED, bg=C_URGENT_BG if urgent else "#FFFFFF")}
-            {_kpi_cell("Важливі", str(len(important)), C_IMPORTANT if important else C_MUTED, bg=C_IMPORTANT_BG if important else "#FFFFFF")}
-            {_kpi_cell("Рахунки", str(len(invoices)), C_INVOICE if invoices else C_MUTED, bg=C_INVOICE_BG if invoices else "#FFFFFF")}
-            {_kpi_cell("Листів", str(total_scanned), C_INK, sublabel=f"-{total_filtered}", is_last=True)}
+            {_kpi_cell(loc["kpi_urgent"], str(len(urgent)), C_URGENT if urgent else C_MUTED, bg=C_URGENT_BG if urgent else "#FFFFFF")}
+            {_kpi_cell(loc["kpi_important"], str(len(important)), C_IMPORTANT if important else C_MUTED, bg=C_IMPORTANT_BG if important else "#FFFFFF")}
+            {_kpi_cell(loc["kpi_invoices"], str(len(invoices)), C_INVOICE if invoices else C_MUTED, bg=C_INVOICE_BG if invoices else "#FFFFFF")}
+            {_kpi_cell(loc["kpi_emails"], str(total_scanned), C_INK, sublabel=f"-{total_filtered}", is_last=True)}
           </tr>
         </table>
       </td>
@@ -1232,7 +1248,7 @@ def build_digest_email(
       <td bgcolor="#FFFFFF" style="background-color:#FFFFFF;padding:7px 14px;border-top:1px solid {C_CARD_BORDER};font-family:{FONT};font-size:10.5px;color:{C_MUTED};word-wrap:break-word;">
         <table width="100%" cellpadding="0" cellspacing="0" border="0" style="table-layout:fixed;border-collapse:collapse;">
           <tr>
-            <td align="left" style="font-family:{FONT};font-size:10.5px;color:{C_MUTED};">Натисніть на тему листа, щоб відкрити оригінал у Classic Outlook.</td>
+            <td align="left" style="font-family:{FONT};font-size:10.5px;color:{C_MUTED};">{loc["footer_hint"]}</td>
             <td width="115" align="right" style="font-family:{FONT};font-size:10.5px;font-weight:bold;color:#475569;">AI Mail Checker</td>
           </tr>
         </table>

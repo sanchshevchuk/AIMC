@@ -1,4 +1,4 @@
-# AIMC — AI Mail Checker `v0.6`
+# AIMC — AI Mail Checker `v0.6.1`
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Server%20RDS-0F2942?style=flat-square)
 ![Outlook](https://img.shields.io/badge/Outlook-Classic%202010--365-0284C7?style=flat-square)
@@ -59,13 +59,7 @@ A lightweight local AI assistant for **Classic Outlook on Windows** that automat
 No Python installation or administrator rights required:
 
 1. Download **`AIMailChecker.exe`** from the latest [GitHub Release](https://github.com/sanchshevchuk/AIMC/releases/latest).
-2. Run once to install for the current user (`%LOCALAPPDATA%\AIMailChecker`):
-
-```powershell
-AIMailChecker.exe --install
-```
-
-This sets up Start Menu shortcuts, Windows tray autostart (enabled by default), the `aimail://` protocol, Office Trusted Protocols, and a standard entry in Windows **Apps & Features**, then opens the Settings window.
+2. **Double-click `AIMailChecker.exe`** (or run `AIMailChecker.exe --install`) to open the guided Windows 11 Installer Wizard (installs into `%LOCALAPPDATA%\AIMailChecker` with live progress, Start Menu shortcuts, Windows autostart, `aimail://` Trusted Protocols, and Windows Apps & Features registration — no admin rights needed).
 
 Future updates can be installed in **one click** directly inside the app without losing any settings.
 
@@ -137,8 +131,9 @@ AIMC/
 │   ├── core.py                  # Config/state management, registry, per-user installer
 │   ├── outlook.py               # Classic Outlook COM/MAPI client & HTML digest builder
 │   ├── ai.py                    # Multi-provider AI client & chunked check orchestrator
+│   ├── i18n.py                  # 10-language digest localization & pluralization
 │   ├── updater.py               # GitHub Releases self-updater with SHA-256 verification
-│   └── ui.py                    # Windows 11 Fluent Tkinter GUI & system tray monitor
+│   └── ui.py                    # Windows 11 Fluent GUI, installer wizard & tray monitor
 ├── assets/                      # App icons, uninstaller icon, and 5 tray state icons
 ├── .github/workflows/
 │   └── release.yml              # Automated Windows .exe build & GitHub Release workflow

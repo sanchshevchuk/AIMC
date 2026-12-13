@@ -15,7 +15,7 @@ import webbrowser
 import pystray
 from PIL import Image, ImageDraw, ImageTk
 
-from . import APP_NAME, AUTHOR_NAME, __version__
+from . import APP_NAME, AUTHOR_NAME, GITHUB_REPO, __version__
 from .ai import (
     fetch_available_models,
     format_model_option,
@@ -30,6 +30,8 @@ from .core import (
     get_app_dir,
     get_asset_path,
     get_log_dir,
+    get_per_user_install_dir,
+    install_per_user,
     is_aimail_protocol_trusted,
     load_config,
     load_state,
@@ -40,6 +42,7 @@ from .core import (
     set_windows_autostart,
     sync_installed_version_meta,
 )
+from .i18n import LANG_CODE_TO_LABEL, LANGUAGE_CHOICES, normalize_lang_code
 from .outlook import (
     get_unread_digest_status,
     is_outlook_running,
@@ -679,14 +682,19 @@ class SettingsWindow:
             fg=INK_BODY,
             anchor="w",
         ).pack(anchor="w")
-        tk.Label(
+        author_lbl = tk.Label(
             sb_footer,
             text=AUTHOR_NAME,
             font=(UI_FONT, 8),
             bg=BG_SIDEBAR,
             fg=INK_MUTED,
             anchor="w",
-        ).pack(anchor="w", pady=(1, 0))
+            cursor="hand2",
+        )
+        author_lbl.pack(anchor="w", pady=(1, 0))
+        author_lbl.bind("<Button-1>", lambda _e: webbrowser.open(f"https://github.com/{GITHUB_REPO}"))
+        author_lbl.bind("<Enter>", lambda _e: author_lbl.configure(fg=BRAND_ACCENT, font=(UI_FONT, 8, "underline")))
+        author_lbl.bind("<Leave>", lambda _e: author_lbl.configure(fg=INK_MUTED, font=(UI_FONT, 8)))
 
         # Crisp 1px vertical divider
         tk.Frame(main_shell, bg=BORDER, width=1).pack(side="left", fill="y")
@@ -1600,9 +1608,14 @@ class SettingsWindow:
         top = tk.Frame(b1, bg=BG_CARD)
         top.grid(row=0, column=0, sticky="ew", pady=(0, 10))
         tk.Label(top, text="Мова дайджесту:", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).pack(side="left")
-        self.lang_var = tk.StringVar(value=pr.get("language", "uk"))
+        cur_lang = normalize_lang_code(pr.get("language", "uk"))
+        self.lang_var = tk.StringVar(value=LANG_CODE_TO_LABEL.get(cur_lang, LANGUAGE_CHOICES[0][1]))
         ttk.Combobox(
-            top, textvariable=self.lang_var, values=["uk", "ru", "en"], state="readonly", width=8
+            top,
+            textvariable=self.lang_var,
+            values=[lbl for _, lbl in LANGUAGE_CHOICES],
+            state="readonly",
+            width=20,
         ).pack(side="left", padx=(8, 0))
 
         _FlatButton(
@@ -1732,7 +1745,7 @@ class SettingsWindow:
         sc["autostart_windows"] = bool(self.autostart_var.get())
 
         pr = cfg.setdefault("prompt", {})
-        pr["language"] = self.lang_var.get()
+        pr["language"] = normalize_lang_code(self.lang_var.get())
         pr["custom_instructions"] = self.prompt_text.get("1.0", "end").strip()
 
         upd = cfg.setdefault("updates", {})
@@ -1917,6 +1930,375 @@ def open_settings_window() -> None:
     if _focus_existing_window():
         return
     SettingsWindow().run()
+
+
+# ---------------------------------------------------------------------------
+# Fluent Per-User Installer Wizard
+# ---------------------------------------------------------------------------
+
+class InstallerWindow:
+    """Interactive Windows 11 Fluent installer wizard with info, options & progress bar."""
+
+    def __init__(self) -> None:
+        _enable_dpi_awareness()
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AIMailChecker.Installer")
+        except Exception:
+            pass
+
+        self.is_frozen = bool(getattr(sys, "frozen", False))
+        self.install_dir = get_per_user_install_dir() if self.is_frozen else get_app_dir()
+        self.already_installed = (
+            (self.install_dir / "AIMailChecker.exe").exists()
+            if self.is_frozen
+            else (self.install_dir / "config.json").exists()
+        )
+        self.installed_ok = False
+        self.installed_path: Optional[Any] = None
+
+        self.root = tk.Tk()
+        self.root.title(f"Встановлення {APP_NAME} v{__version__}")
+        self.root.configure(bg=BG_CANVAS)
+
+        self._icon_photos: List[ImageTk.PhotoImage] = []
+        self._banner_logo: Optional[ImageTk.PhotoImage] = None
+        ico_path = get_asset_path("app.ico")
+        if ico_path.exists():
+            try:
+                self.root.iconbitmap(default=str(ico_path))
+            except Exception:
+                pass
+        logo_path = get_asset_path("logo.png")
+        if logo_path.exists():
+            try:
+                logo_im = Image.open(logo_path).convert("RGBA")
+                self._icon_photos = [
+                    ImageTk.PhotoImage(logo_im.resize((sz, sz), Image.Resampling.LANCZOS))
+                    for sz in (16, 32, 48, 64)
+                ]
+                self.root.iconphoto(True, *self._icon_photos)
+                self._banner_logo = ImageTk.PhotoImage(logo_im.resize((42, 42), Image.Resampling.LANCZOS))
+            except Exception:
+                pass
+
+        try:
+            self._dpi_scale = max(1.0, min(2.5, float(self.root.winfo_fpixels("1i")) / 96.0))
+        except Exception:
+            self._dpi_scale = 1.0
+
+        w, h = self._s(580), self._s(485)
+        self.root.update_idletasks()
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        x = max(16, (sw - w) // 2)
+        y = max(16, (sh - h) // 2)
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+        self.root.minsize(self._s(520), self._s(440))
+        self.root.resizable(False, False)
+
+        if ico_path.exists():
+            try:
+                user32 = ctypes.windll.user32
+                hwnd = user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+                if hwnd:
+                    h_big = user32.LoadImageW(None, str(ico_path), 1, 48, 48, 0x0010)
+                    h_small = user32.LoadImageW(None, str(ico_path), 1, 16, 16, 0x0010)
+                    if h_big:
+                        user32.SendMessageW(hwnd, 0x0080, 1, h_big)
+                    if h_small:
+                        user32.SendMessageW(hwnd, 0x0080, 0, h_small)
+            except Exception:
+                pass
+
+        self._configure_styles()
+        self._build_ui()
+
+    def _s(self, px: int) -> int:
+        return int(round(px * self._dpi_scale))
+
+    def _configure_styles(self) -> None:
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure(
+            "Card.TCheckbutton",
+            font=(UI_FONT, 9),
+            background=BG_CARD,
+            foreground=INK_PRIMARY,
+            indicatorbackground=BG_CARD,
+            indicatorforeground=BRAND_NAVY,
+            focuscolor=BG_CARD,
+            padding=(2, 3),
+        )
+        style.map(
+            "Card.TCheckbutton",
+            background=[("active", BG_CARD)],
+            indicatorbackground=[("selected", BRAND_NAVY), ("active", "#E0F2FE")],
+            indicatorforeground=[("selected", "#FFFFFF")],
+        )
+        style.configure(
+            "Installer.Horizontal.TProgressbar",
+            troughcolor="#E2E8F0",
+            background=BRAND_ACCENT,
+            bordercolor="#E2E8F0",
+            lightcolor=BRAND_ACCENT,
+            darkcolor=BRAND_ACCENT,
+            thickness=self._s(10),
+        )
+
+    def _build_ui(self) -> None:
+        # Bottom footer packed first so buttons are never clipped
+        footer = tk.Frame(self.root, bg=BG_CARD, padx=18, pady=11)
+        footer.pack(side="bottom", fill="x")
+        tk.Frame(self.root, bg=BORDER, height=1).pack(side="bottom", fill="x")
+
+        tk.Label(
+            footer,
+            text=f"v{__version__} · Поточний користувач (без прав адміна)",
+            font=(UI_FONT, 8),
+            bg=BG_CARD,
+            fg=INK_MUTED,
+        ).pack(side="left")
+
+        self.btn_bar = tk.Frame(footer, bg=BG_CARD)
+        self.btn_bar.pack(side="right")
+
+        action_label = "Оновити / Встановити" if self.already_installed else "Встановити"
+        self.btn_install = _FlatButton(
+            self.btn_bar,
+            text=action_label,
+            command=self._start_install,
+            variant="primary",
+            padx=18,
+            pady=6,
+        )
+        self.btn_install.pack(side="left", padx=(0, 8))
+
+        self.btn_cancel = _FlatButton(
+            self.btn_bar,
+            text="Скасувати",
+            command=self.root.destroy,
+            variant="secondary",
+            padx=14,
+            pady=6,
+        )
+        self.btn_cancel.pack(side="left")
+
+        # Top brand header
+        tk.Frame(self.root, bg="#38BDF8", height=3).pack(fill="x")
+        banner = tk.Frame(self.root, bg=BRAND_NAVY, padx=20, pady=15)
+        banner.pack(fill="x")
+        if self._banner_logo is not None:
+            tk.Label(banner, image=self._banner_logo, bg=BRAND_NAVY).pack(side="left", padx=(0, 14))
+        b_txt = tk.Frame(banner, bg=BRAND_NAVY)
+        b_txt.pack(side="left", fill="x", expand=True)
+        title_txt = (
+            f"Оновлення {APP_NAME}" if self.already_installed else f"Встановлення {APP_NAME}"
+        )
+        tk.Label(
+            b_txt,
+            text=title_txt,
+            font=(UI_FONT, 14, "bold"),
+            bg=BRAND_NAVY,
+            fg="#FFFFFF",
+            anchor="w",
+        ).pack(anchor="w")
+        tk.Label(
+            b_txt,
+            text=f"Версія {__version__} · Локальний ШІ-дайджест для Classic Outlook",
+            font=(UI_FONT, 9),
+            bg=BRAND_NAVY,
+            fg="#CBD5E1",
+            anchor="w",
+        ).pack(anchor="w", pady=(2, 0))
+
+        # Body area
+        body = tk.Frame(self.root, bg=BG_CANVAS, padx=18, pady=14)
+        body.pack(fill="both", expand=True)
+
+        # Card 1: Installation details
+        info_card, info_body = _make_card(body, title="Що буде виконано", pad=(14, 11))
+        info_card.pack(fill="x", pady=(0, 10))
+        info_body.columnconfigure(1, weight=1)
+
+        rows = [
+            ("Папка:", str(self.install_dir)),
+            ("Компоненти:", "Ярлики в меню «Пуск», протокол aimail:// та Office Trusted Protocols"),
+            ("Видалення:", "Доступне через «Програми та засоби» Windows"),
+            ("Дані:", "Листи Outlook та існуючий config.json залишаться недоторканими"),
+        ]
+        for r_idx, (k_txt, v_txt) in enumerate(rows):
+            tk.Label(
+                info_body,
+                text=k_txt,
+                font=(UI_FONT, 8, "bold"),
+                bg=BG_CARD,
+                fg=INK_MUTED,
+                anchor="nw",
+            ).grid(row=r_idx, column=0, sticky="nw", pady=2, padx=(0, 10))
+            tk.Label(
+                info_body,
+                text=v_txt,
+                font=(UI_FONT, 8),
+                bg=BG_CARD,
+                fg=INK_PRIMARY,
+                anchor="w",
+                justify="left",
+                wraplength=self._s(415),
+            ).grid(row=r_idx, column=1, sticky="w", pady=2)
+
+        # Card 2: Options
+        self.opts_card, opts_body = _make_card(body, title="Параметри запуску", pad=(14, 10))
+        self.opts_card.pack(fill="x", pady=(0, 10))
+
+        self.autostart_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            opts_body,
+            text="Запускати AI Mail Checker автоматично разом із Windows (у треї)",
+            variable=self.autostart_var,
+            style="Card.TCheckbutton",
+        ).pack(anchor="w")
+
+        self.open_settings_var = tk.BooleanVar(value=not self.already_installed)
+        ttk.Checkbutton(
+            opts_body,
+            text="Відкрити вікно налаштувань після встановлення",
+            variable=self.open_settings_var,
+            style="Card.TCheckbutton",
+        ).pack(anchor="w", pady=(3, 0))
+
+        # Card 3: Progress card (hidden until Install clicked)
+        self.prog_card, prog_body = _make_card(body, title="Хід встановлення", pad=(14, 11))
+        prog_top = tk.Frame(prog_body, bg=BG_CARD)
+        prog_top.pack(fill="x", pady=(0, 6))
+        self.step_var = tk.StringVar(value="Підготовка до встановлення...")
+        self.step_lbl = tk.Label(
+            prog_top,
+            textvariable=self.step_var,
+            font=(UI_FONT, 9),
+            bg=BG_CARD,
+            fg=INK_BODY,
+            anchor="w",
+        )
+        self.step_lbl.pack(side="left", fill="x", expand=True)
+        self.pct_var = tk.StringVar(value="0%")
+        tk.Label(
+            prog_top,
+            textvariable=self.pct_var,
+            font=(UI_FONT, 9, "bold"),
+            bg=BG_CARD,
+            fg=BRAND_NAVY,
+        ).pack(side="right")
+
+        self.progress = ttk.Progressbar(
+            prog_body,
+            mode="determinate",
+            maximum=100,
+            value=0,
+            style="Installer.Horizontal.TProgressbar",
+        )
+        self.progress.pack(fill="x")
+
+        self.done_hint_var = tk.StringVar(value="")
+        self.done_hint_lbl = tk.Label(
+            prog_body,
+            textvariable=self.done_hint_var,
+            font=(UI_FONT, 8),
+            bg=BG_CARD,
+            fg=SEM_OK,
+            anchor="w",
+            justify="left",
+            wraplength=self._s(500),
+        )
+        self.done_hint_lbl.pack(anchor="w", pady=(8, 0))
+
+    def _update_progress(self, pct: int, text: str) -> None:
+        self.progress["value"] = max(0, min(100, pct))
+        self.pct_var.set(f"{pct}%")
+        self.step_var.set(text)
+
+    def _start_install(self) -> None:
+        self.btn_install.configure(state="disabled", text="Встановлення...")
+        self.btn_cancel.configure(state="disabled")
+        self.opts_card.pack_forget()
+        self.prog_card.pack(fill="x", pady=(0, 10))
+        self._update_progress(5, "Підготовка до встановлення...")
+
+        enable_autostart = bool(self.autostart_var.get())
+
+        def on_progress(pct: int, msg: str) -> None:
+            self.root.after(0, lambda p=pct, m=msg: self._update_progress(p, m))
+
+        def worker() -> None:
+            try:
+                inst_dir = install_per_user(
+                    enable_autostart=enable_autostart,
+                    quiet=True,
+                    progress_cb=on_progress,
+                )
+                self.root.after(0, lambda d=inst_dir: self._on_finished(d, None))
+            except Exception as exc:
+                self.root.after(0, lambda err=str(exc): self._on_finished(None, err))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_finished(self, inst_dir: Optional[Any], err: Optional[str]) -> None:
+        if err:
+            self.step_lbl.configure(fg=SEM_ERR)
+            self.step_var.set("Помилка під час встановлення.")
+            self.done_hint_lbl.configure(fg=SEM_ERR)
+            self.done_hint_var.set(err)
+            self.btn_install.configure(state="normal", text="Спробувати ще раз")
+            self.btn_cancel.configure(state="normal", text="Закрити")
+            return
+
+        self.installed_ok = True
+        self.installed_path = inst_dir
+        self._update_progress(100, f"{APP_NAME} v{__version__} успішно встановлено!")
+        self.step_lbl.configure(fg=SEM_OK, font=(UI_FONT, 9, "bold"))
+        self.done_hint_var.set(
+            "Натисніть «Готово», щоб запустити програму у системному треї."
+            + (" Також відкриється вікно налаштувань." if self.open_settings_var.get() else "")
+        )
+
+        self.btn_cancel.pack_forget()
+        self.btn_install.pack_forget()
+        _FlatButton(
+            self.btn_bar,
+            text="Готово",
+            command=self._finish_and_launch,
+            variant="primary",
+            padx=22,
+            pady=6,
+        ).pack(side="left")
+
+    def _finish_and_launch(self) -> None:
+        inst_dir = self.installed_path or self.install_dir
+        open_settings = bool(self.open_settings_var.get())
+        try:
+            if self.is_frozen:
+                target_exe = str(inst_dir / "AIMailChecker.exe")
+                subprocess.Popen([target_exe], cwd=str(inst_dir))
+                if open_settings:
+                    subprocess.Popen([target_exe, "--settings"], cwd=str(inst_dir))
+            else:
+                pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+                exe = pythonw if os.path.exists(pythonw) else sys.executable
+                subprocess.Popen([exe, str(inst_dir / "run_tray.pyw")], cwd=str(inst_dir))
+                if open_settings:
+                    subprocess.Popen([exe, str(inst_dir / "main.py"), "--settings"], cwd=str(inst_dir))
+        except Exception as exc:
+            logger.warning("Post-install launch failed: %s", exc)
+        self.root.destroy()
+
+    def run(self) -> bool:
+        self.root.mainloop()
+        return self.installed_ok
+
+
+def run_installer_wizard() -> bool:
+    return InstallerWindow().run()
 
 
 # ---------------------------------------------------------------------------

@@ -11,7 +11,7 @@ import sys
 import time
 import winreg
 from pathlib import Path
-from typing import Any, Dict, Iterable, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Optional, Set, Tuple
 
 import pythoncom
 import win32com.client
@@ -28,28 +28,26 @@ STOP_EVENT_NAME = "Local\\AIMailCheckerStopEvent"
 RUN_MUTEX_NAME = "Local\\AIMailCheckerRunMutex"
 
 DEFAULT_PROMPT = (
-    "Проаналізуй вхідні електронні листи і допоможи власнику скриньки нічого важливого не пропустити.\n"
-    "1. У категорію 'urgent' додай ЛИШЕ реальні термінові листи, дедлайни, прострочки, критичні питання "
-    "від клієнтів, партнерів, керівництва чи юридичні питання (крім рахунків на оплату). "
-    "НІКОЛИ не додавай у 'urgent' підтвердження вже виконаних оплат/дій або листи з дією «Взяти до відома» — їм місце у 'fyi'.\n"
-    "2. У категорію 'invoices' ОБОВ'ЯЗКОВО виділи окремо ЛИШЕ неопрацьовані/неоплачені рахунки на оплату, інвойси, "
-    "рахунки-фактури, акти, вимоги оплати та продовження сервісів (вкажи суму, валюту і термін оплати). "
-    "Якщо рахунок уже має статус 'Переслано' / 'Є відповідь' АБО серед листів є пізніший лист (навіть в іншому ланцюжку) "
-    "про оплату/погодження/передачу в оплату — НЕ додавай його в 'invoices', перенеси в 'fyi' або пропусти. "
-    "Дублі одного рахунку об'єднуй в один пункт.\n"
-    "3. У категорію 'important' додай інші робочі листи, які очікують відповіді або рішення.\n"
-    "4. У категорію 'fyi' додай лише змістовні робочі/особисті листи до відома (коротко, 1 рядок).\n"
-    "5. У 'skipped_count' (повністю приховуй навіть із 'fyi'!) відправляй: рекламу, промо, новини, "
-    "одноразові коди підтвердження/OTP, тестові повідомлення (Outlook/test), автоматичні сповіщення "
-    "Google/Maps/YouTube/Apple (геодані, хронологія, підписки) та спам.\n"
-    "6. Об'єднуй кілька листів з одного ланцюжка (однієї теми/RE:) в ОДИН підсумковий пункт "
-    "(вказуй 'email_index' найновішого листа в ланцюжку).\n"
-    "7. Звертай увагу на поля 'Кому' vs 'Копія (CC)' та статус відповіді: "
-    "якщо власник скриньки стоїть лише в 'Копія (CC)', не приписуй йому задачу іншого виконавця "
-    "(позначай як контроль/до відома). Якщо на лист уже стоїть статус 'Є відповідь' або 'Переслано' — "
-    "НЕ додавай його ні в 'urgent', ні в 'invoices', ні в 'important' (перенось у 'fyi' або пропускай), "
-    "хіба що у вашій відповіді прямо зазначено невиконану обіцянку. "
-    "Для кожного листа збережи точний 'email_index', скриньку (mailbox) та короткий цілісний рекап (1-2 речення: суть, дедлайн і що потрібно зробити)."
+    "Analyze the incoming emails and help the mailbox owner make sure nothing important is missed.\n"
+    "1. Put into 'urgent' ONLY truly urgent emails: deadlines, overdue items, critical requests "
+    "from clients, partners, management, or legal matters (excluding payment invoices). "
+    "NEVER put payment confirmations or 'for your information' emails into 'urgent' — move them to 'fyi'.\n"
+    "2. Put into 'invoices' ONLY unprocessed/unpaid invoices, bills, acts, payment requests, and service renewals "
+    "(include amount, currency, and due date). If an invoice already has status 'Forwarded' / 'Replied' "
+    "OR a later email (even in another thread) confirms payment/approval/forwarding for payment, "
+    "do NOT put it in 'invoices' — move it to 'fyi' or skip it. Merge duplicate invoices into a single item.\n"
+    "3. Put into 'important' other actionable work emails awaiting a reply or decision.\n"
+    "4. Put into 'fyi' only meaningful work/personal informational emails (brief, 1 line).\n"
+    "5. Count in 'skipped_count' (hide completely, even from 'fyi'): ads, promos, newsletters, "
+    "one-time verification/OTP codes, Outlook test messages, automated Google/Maps/YouTube/Apple notifications, and spam.\n"
+    "6. Merge multiple messages from the same thread (same subject/RE:) into ONE summary item "
+    "(use 'email_index' of the newest message in the thread).\n"
+    "7. Pay close attention to 'To' vs 'CC' and reply status: if the mailbox owner is only in 'CC', "
+    "do not assign another person's task to them (treat as FYI/monitoring). If a message already has status "
+    "'Replied' or 'Forwarded', do NOT place it in 'urgent', 'invoices', or 'important' (move to 'fyi' or skip), "
+    "unless the sent reply explicitly mentions an unfulfilled promise. "
+    "For every item keep the exact 'email_index', mailbox name, and a concise single-paragraph recap "
+    "(1-2 sentences covering essence, deadline, and needed action)."
 )
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -456,10 +454,35 @@ def _create_shortcut(
         pythoncom.CoUninitialize()
 
 
-def install_per_user(enable_autostart: bool = True, quiet: bool = False) -> Path:
+def is_running_from_uninstalled_exe() -> bool:
+    """True when launched as a frozen .exe from outside %LOCALAPPDATA%\\AIMailChecker (e.g., Downloads)."""
+    if not getattr(sys, "frozen", False):
+        return False
+    try:
+        exe_dir = Path(sys.executable).resolve().parent
+        inst_dir = get_per_user_install_dir().resolve()
+        return exe_dir != inst_dir
+    except Exception:
+        return False
+
+
+def install_per_user(
+    enable_autostart: bool = True,
+    quiet: bool = False,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+) -> Path:
+    def _report(pct: int, msg: str) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb(pct, msg)
+            except Exception:
+                pass
+
     is_frozen = bool(getattr(sys, "frozen", False))
+    _report(10, "Зупинка попереднього фонового процесу...")
     signal_running_tray_to_stop(wait_sec=1.5)
 
+    _report(30, "Копіювання файлів програми та іконок...")
     if is_frozen:
         install_dir = get_per_user_install_dir()
         install_dir.mkdir(parents=True, exist_ok=True)
@@ -485,15 +508,20 @@ def install_per_user(enable_autostart: bool = True, quiet: bool = False) -> Path
     app_ico_str = str(app_ico) if app_ico.exists() else exe
     uninst_ico_str = str(uninst_ico) if uninst_ico.exists() else app_ico_str
 
+    _report(55, "Реєстрація протоколу aimail:// та Office Trusted Protocols...")
     _register_protocol_cmd(_join_cmd(exe, base_args, '--open "%1"'), include_trust=True)
 
+    _report(72, "Створення ярликів «Пуск» і запису в «Програмах та засобах»...")
     uninstall_cmd = _join_cmd(exe, base_args, "--uninstall")
+    quiet_uninstall_cmd = _join_cmd(exe, base_args, "--uninstall --quiet")
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, UNINSTALL_REG_KEY) as key:
         winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, APP_NAME)
         winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, __version__)
         winreg.SetValueEx(key, "Publisher", 0, winreg.REG_SZ, AUTHOR_NAME)
+        winreg.SetValueEx(key, "InstallDate", 0, winreg.REG_SZ, datetime.datetime.now().strftime("%Y%m%d"))
         winreg.SetValueEx(key, "InstallLocation", 0, winreg.REG_SZ, str(install_dir))
         winreg.SetValueEx(key, "UninstallString", 0, winreg.REG_SZ, uninstall_cmd)
+        winreg.SetValueEx(key, "QuietUninstallString", 0, winreg.REG_SZ, quiet_uninstall_cmd)
         winreg.SetValueEx(key, "DisplayIcon", 0, winreg.REG_SZ, app_ico_str)
         winreg.SetValueEx(key, "NoModify", 0, winreg.REG_DWORD, 1)
         winreg.SetValueEx(key, "NoRepair", 0, winreg.REG_DWORD, 1)
@@ -525,19 +553,28 @@ def install_per_user(enable_autostart: bool = True, quiet: bool = False) -> Path
         uninst_ico_str,
     )
 
+    _report(90, "Налаштування автозапуску Windows...")
     if enable_autostart:
         set_windows_autostart(True, f'"{exe}" {base_args}'.strip())
-        cfg_file = install_dir / "config.json"
-        if cfg_file.exists():
-            try:
-                with open(cfg_file, "r", encoding="utf-8") as f:
-                    existing_cfg = json.load(f)
-                if isinstance(existing_cfg, dict):
-                    existing_cfg.setdefault("schedule", {})["autostart_windows"] = True
-                    with open(cfg_file, "w", encoding="utf-8") as f:
-                        json.dump(existing_cfg, f, ensure_ascii=False, indent=2)
-            except Exception as exc:
-                logger.warning("Failed to sync autostart_windows in config.json: %s", exc)
+    else:
+        try:
+            set_windows_autostart(False)
+        except Exception:
+            pass
+
+    cfg_file = install_dir / "config.json"
+    if cfg_file.exists():
+        try:
+            with open(cfg_file, "r", encoding="utf-8") as f:
+                existing_cfg = json.load(f)
+            if isinstance(existing_cfg, dict):
+                existing_cfg.setdefault("schedule", {})["autostart_windows"] = bool(enable_autostart)
+                with open(cfg_file, "w", encoding="utf-8") as f:
+                    json.dump(existing_cfg, f, ensure_ascii=False, indent=2)
+        except Exception as exc:
+            logger.warning("Failed to sync autostart_windows in config.json: %s", exc)
+
+    _report(100, f"{APP_NAME} v{__version__} успішно встановлено!")
 
     if not quiet:
         msg = (

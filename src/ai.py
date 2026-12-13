@@ -20,6 +20,7 @@ from .core import (
     register_url_protocol,
     save_state,
 )
+from .i18n import AI_LANGUAGE_NAMES, normalize_lang_code
 from .outlook import (
     EmailMessage,
     build_digest_email,
@@ -44,64 +45,58 @@ OPENAI_SKIP_SUBSTRINGS = (
     "whisper", "embedding", "moderation", "search", "sora",
 )
 
-LANG_NAMES = {
-    "uk": "українською мовою",
-    "ru": "на русском языке",
-    "en": "in English",
-}
-
 JSON_SCHEMA_INSTRUCTIONS = """
-Поверни відповідь СТРОГО у форматі валідного JSON (без пояснень до чи після JSON) за такою структурою:
+Return your answer STRICTLY as valid JSON (no markdown commentary before or after the JSON) with this structure:
 {
-  "overall_summary": "Короткий загальний підсумок (1-2 речення) по пошті за період.",
+  "overall_summary": "Brief overall summary (1-2 sentences) of the mailbox activity for this period.",
   "urgent": [
     {
       "email_index": 1,
-      "mailbox": "назва скриньки",
-      "sender": "Ім'я <email>",
-      "subject": "Тема листа",
-      "received": "ДД.ММ.РРРР ГГ:ХХ",
-      "reply_status": "Без відповіді | Є відповідь | Переслано",
-      "summary": "Короткий цілісний рекап (1-2 речення): суть листа, дедлайн і що потрібно зробити — одним абзацом без повторів."
+      "mailbox": "mailbox name",
+      "sender": "Name <email>",
+      "subject": "Email subject",
+      "received": "DD.MM.YYYY HH:MM",
+      "reply_status": "No reply | Replied | Forwarded",
+      "summary": "Concise single-paragraph recap (1-2 sentences): essence, deadline, and needed action without repetition."
     }
   ],
   "invoices": [
     {
       "email_index": 2,
-      "mailbox": "назва скриньки",
-      "sender": "Постачальник / Відправник <email>",
-      "subject": "Тема листа",
-      "received": "ДД.ММ.РРРР ГГ:ХХ",
-      "reply_status": "Без відповіді | Є відповідь | Переслано",
-      "amount": "Сума та валюта (або 'не вказано')",
-      "due_date": "ДД.ММ.РРРР (або '')",
-      "summary": "Короткий рекап (1 речення): за що рахунок і що потрібно зробити."
+      "mailbox": "mailbox name",
+      "sender": "Vendor / Sender <email>",
+      "subject": "Email subject",
+      "received": "DD.MM.YYYY HH:MM",
+      "reply_status": "No reply | Replied | Forwarded",
+      "amount": "Amount and currency (or 'not specified')",
+      "due_date": "DD.MM.YYYY (or '')",
+      "summary": "Brief recap (1 sentence): what the invoice is for and what is needed."
     }
   ],
   "important": [
     {
       "email_index": 3,
-      "mailbox": "назва скриньки",
-      "sender": "Ім'я <email>",
-      "subject": "Тема листа",
-      "received": "ДД.ММ.РРРР ГГ:ХХ",
-      "reply_status": "Без відповіді | Є відповідь | Переслано",
-      "summary": "Короткий цілісний рекап (1-2 речення): суть запиту і яка відповідь/рішення очікується."
+      "mailbox": "mailbox name",
+      "sender": "Name <email>",
+      "subject": "Email subject",
+      "received": "DD.MM.YYYY HH:MM",
+      "reply_status": "No reply | Replied | Forwarded",
+      "summary": "Concise single-paragraph recap (1-2 sentences): essence and what reply/decision is expected."
     }
   ],
   "fyi": [
     {
       "email_index": 4,
-      "mailbox": "назва скриньки",
-      "sender": "Ім'я",
-      "subject": "Тема листа",
-      "received": "ДД.ММ.РРРР ГГ:ХХ",
-      "summary": "Коротко суть в 1 рядок"
+      "mailbox": "mailbox name",
+      "sender": "Name",
+      "subject": "Email subject",
+      "received": "DD.MM.YYYY HH:MM",
+      "summary": "Brief 1-line summary"
     }
   ],
   "skipped_count": 0
 }
-Уважно перевір КОЖЕН лист у списку: НЕ пропускай у skipped_count жодного реального рахунку, акту, вимоги оплати, технічного попередження або робочого запиту від колег/керівництва.
+Inspect EVERY email in the list carefully: NEVER put a real invoice, act, payment request, technical alert, or work request from colleagues/management into skipped_count.
 """.strip()
 
 
@@ -349,11 +344,16 @@ def analyze_emails(
         raise ValueError(f"Не вказано модель для провайдера '{provider_name}'.")
 
     prompt_cfg = config.get("prompt", {})
-    lang = LANG_NAMES.get(prompt_cfg.get("language", "uk"), "українською мовою")
+    lang_code = normalize_lang_code(prompt_cfg.get("language", "uk"))
+    lang_name = AI_LANGUAGE_NAMES.get(lang_code, "English")
     custom = (prompt_cfg.get("custom_instructions") or "").strip()
 
-    system_prompt = f"Ти — персональний бізнес-асистент для аналізу електронної пошти. Відповідай {lang}.\n\n{custom}\n\n{JSON_SCHEMA_INSTRUCTIONS}"
-    user_prompt = f"Ось {len(emails)} листів із Outlook для аналізу:\n\n{_format_emails_for_prompt(emails)}"
+    system_prompt = (
+        f"You are a personal executive email assistant. "
+        f"Write all digest text fields (overall_summary and every summary) strictly in {lang_name}.\n\n"
+        f"{custom}\n\n{JSON_SCHEMA_INSTRUCTIONS}"
+    )
+    user_prompt = f"Here are {len(emails)} Outlook emails to analyze:\n\n{_format_emails_for_prompt(emails)}"
 
     logger.info("Sending %d emails to %s (%s)...", len(emails), provider_name, model)
     used_model = model
@@ -731,8 +731,11 @@ def _process_batch(
             "fyi": 0,
         }
 
-    provider_label = "Тестовий режим (без ШІ)" if offline_preview else f"{provider_name} / {used_model}"
-    subject, html_body = build_digest_email(analysis, batch_stats, provider_label, lookback_hours, mailbox_label)
+    lang_code = normalize_lang_code(cfg.get("prompt", {}).get("language", "uk"))
+    provider_label = "Offline Preview (no AI)" if offline_preview else f"{provider_name} / {used_model}"
+    subject, html_body = build_digest_email(
+        analysis, batch_stats, provider_label, lookback_hours, mailbox_label, lang=lang_code
+    )
     dest = save_digest_to_outlook(
         subject=subject,
         html_body=html_body,
@@ -866,8 +869,11 @@ def run_check(
 
             merged["overall_summary"] = " ".join(summaries)
             if _has_digest_items(merged):
-                provider_label = "Тестовий режим (без ШІ)" if offline_preview else f"{provider_name} / {active_model}"
-                subject, html_body = build_digest_email(merged, stats, provider_label, lookback_hours, "")
+                lang_code = normalize_lang_code(cfg.get("prompt", {}).get("language", "uk"))
+                provider_label = "Offline Preview (no AI)" if offline_preview else f"{provider_name} / {active_model}"
+                subject, html_body = build_digest_email(
+                    merged, stats, provider_label, lookback_hours, "", lang=lang_code
+                )
                 dest = save_digest_to_outlook(
                     subject=subject,
                     html_body=html_body,

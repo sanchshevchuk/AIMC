@@ -4,6 +4,23 @@
 
 ---
 
+## v0.6.1 (2026-12-13) — Fluent Installer Wizard, 10-Language Digest & English Prompt
+
+### New & Improved
+- **Guided Windows 11 Fluent Installer Wizard (`src/ui.py`, `src/core.py`, `main.py`):**
+  - Double-clicking a downloaded `AIMailChecker.exe` (or running `--install`) now launches a dedicated Fluent Installer Wizard with installation details, autostart/settings options, and a live `0% → 100%` progress bar.
+  - Added `InstallDate` and `QuietUninstallString` to the per-user Windows **Installed Apps** registry entry (`HKCU\...\Uninstall\AIMailChecker`).
+- **10-Language Localized HTML Digest (`src/i18n.py`, `src/outlook.py`, `src/ai.py`):**
+  - Expanded digest language selector to 10 popular languages (`uk`, `en`, `pl`, `de`, `es`, `fr`, `it`, `pt`, `tr`, `ru`).
+  - All email digest UI chrome (subject counters, KPI tiles, section titles, invoice strip, table headers, turnaround badges like `Replied same day` / `Replied in N days`, and footer) now dynamically adapts to the selected digest language.
+  - Multi-language tray urgent-subject detection (`URGENT_SUBJ_RE`) works across all 10 languages.
+- **English Default AI Prompt (`src/core.py`, `src/ai.py`, `config.example.json`):**
+  - Switched `DEFAULT_PROMPT` and JSON schema instructions to crisp English while instructing the AI to output summaries strictly in the selected digest language.
+- **Clickable GitHub Link (`src/ui.py`):**
+  - Clicking the author name in the sidebar footer opens the `sanchshevchuk/AIMC` GitHub repository in the default browser.
+
+---
+
 ## v0.6 (2026-12-13) — GitHub Releases Auto-Updater & Public AIMC Release
 
 ### Highlights
