@@ -5,6 +5,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.7.8] — 2026-12-14
+
+### Fixed
+- **Zero-Overflow Layout & Auto-Hiding Scrollbars (`src/ui.py`):**
+  - Expanded default window sizes to `780×680` for `SetupWizardWindow` and `960×715` for `SettingsWindow` (safely clamped to screen bounds) and tightened Step 3 spacing so every wizard step (including the Step 3 privacy callout) and all 5 Settings tabs fit cleanly without scrolling.
+  - Removed fixed `uniform` column squeezing on the Setup Wizard stepper so longer localized labels (e.g. `Ключ і модель`) never clip.
+  - Updated `_ScrollablePage` to automatically hide its vertical scrollbar whenever content fits inside the viewport, displaying it only when expanded sections or many mailboxes overflow.
+
+---
+
 ## [0.7.7] — 2026-12-14
 
 ### Improved

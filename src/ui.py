@@ -547,7 +547,7 @@ def _make_page_header(parent: tk.Misc, title: str, subtitle: str) -> tk.Frame:
 
 
 class _ScrollablePage(tk.Frame):
-    """Vertical scroll container for pages with dynamic or tall content."""
+    """Vertical scroll container that shows its scrollbar only when content actually overflows."""
 
     def __init__(self, parent: tk.Misc, bg: str = BG_CANVAS) -> None:
         super().__init__(parent, bg=bg, bd=0, highlightthickness=0)
@@ -557,20 +557,35 @@ class _ScrollablePage(tk.Frame):
 
         self._win_id = self.canvas.create_window((0, 0), window=self.content, anchor="nw")
         self.canvas.configure(yscrollcommand=self.vsb.set)
+        self._vsb_visible = False
 
         self.canvas.pack(side="left", fill="both", expand=True)
-        self.vsb.pack(side="right", fill="y")
 
         self.content.bind("<Configure>", self._on_content_configure)
         self.canvas.bind("<Configure>", self._on_canvas_configure)
         self.canvas.bind("<Enter>", self._bind_wheel)
         self.canvas.bind("<Leave>", self._unbind_wheel)
 
-    def _on_content_configure(self, _event: Any = None) -> None:
+    def _sync_scrollbar(self) -> None:
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        ch = self.canvas.winfo_height()
+        if ch <= 1:
+            return
+        needs = self.content.winfo_reqheight() > ch + 2
+        if needs and not self._vsb_visible:
+            self.vsb.pack(side="right", fill="y")
+            self._vsb_visible = True
+        elif not needs and self._vsb_visible:
+            self.vsb.pack_forget()
+            self.canvas.yview_moveto(0.0)
+            self._vsb_visible = False
+
+    def _on_content_configure(self, _event: Any = None) -> None:
+        self._sync_scrollbar()
 
     def _on_canvas_configure(self, event: Any) -> None:
         self.canvas.itemconfigure(self._win_id, width=event.width)
+        self._sync_scrollbar()
 
     def _on_mousewheel(self, event: Any) -> None:
         if self.content.winfo_reqheight() > self.canvas.winfo_height():
@@ -623,8 +638,8 @@ class SettingsWindow:
                 pass
 
         self._dpi_scale = self._detect_dpi_scale()
-        self._set_initial_geometry(self._s(920), self._s(645))
-        self.root.minsize(self._s(820), self._s(560))
+        self._set_initial_geometry(self._s(960), self._s(715))
+        self.root.minsize(self._s(860), self._s(620))
         if ico_path.exists():
             self._apply_win32_taskbar_icon(ico_path)
 
@@ -3005,7 +3020,7 @@ class SetupWizardWindow:
                     for sz in (16, 32, 48, 64)
                 ]
                 self.root.iconphoto(True, *self._icon_photos)
-                self._banner_logo = ImageTk.PhotoImage(logo_im.resize((38, 38), Image.Resampling.LANCZOS))
+                self._banner_logo = ImageTk.PhotoImage(logo_im.resize((34, 34), Image.Resampling.LANCZOS))
             except Exception:
                 pass
 
@@ -3016,12 +3031,12 @@ class SetupWizardWindow:
 
         self.root.update_idletasks()
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        w = min(self._s(700), max(600, sw - 60))
-        h = min(self._s(600), max(500, sh - 80))
+        w = min(self._s(780), max(680, sw - 60))
+        h = min(self._s(680), max(560, sh - 80))
         x = max(16, (sw - w) // 2)
         y = max(16, (sh - h) // 2)
         self.root.geometry(f"{w}x{h}+{x}+{y}")
-        self.root.minsize(self._s(620), self._s(520))
+        self.root.minsize(self._s(700), self._s(580))
 
         if ico_path.exists():
             _apply_win32_hwnd_icon(self.root, ico_path)
@@ -3148,7 +3163,7 @@ class SetupWizardWindow:
 
         # Top brand header
         tk.Frame(self.root, bg="#38BDF8", height=3).pack(fill="x")
-        banner = tk.Frame(self.root, bg=BRAND_NAVY, padx=20, pady=12)
+        banner = tk.Frame(self.root, bg=BRAND_NAVY, padx=20, pady=9)
         banner.pack(fill="x")
         if self._banner_logo is not None:
             tk.Label(banner, image=self._banner_logo, bg=BRAND_NAVY).pack(side="left", padx=(0, 13))
@@ -3200,7 +3215,8 @@ class SetupWizardWindow:
         )
 
         for idx, step_key in enumerate(self._STEP_KEYS):
-            self._stepper_frame.columnconfigure(idx, weight=1, uniform="wizstep")
+            # Auto-size columns (no uniform squeezing) so longer labels like "Ключ і модель" never clip
+            self._stepper_frame.columnconfigure(idx, weight=1)
             is_done = idx < self._step
             is_cur = idx == self._step
             can_click = is_done and not self._check_running and not self._check_completed
@@ -3208,7 +3224,7 @@ class SetupWizardWindow:
             cell = tk.Frame(self._stepper_frame, bg=BG_CARD, cursor="hand2" if can_click else "")
             cell.grid(row=0, column=idx, sticky="nsew")
 
-            inner = tk.Frame(cell, bg=BG_CARD, pady=8, padx=4)
+            inner = tk.Frame(cell, bg=BG_CARD, pady=7, padx=6)
             inner.pack(fill="x")
 
             badge_bg = SEM_OK if is_done else (BRAND_ACCENT if is_cur else "#E2E8F0")
@@ -3503,16 +3519,16 @@ class SetupWizardWindow:
             f,
             self._t("wiz_p3_title", provider=prov_label),
             self._t("wiz_p3_sub"),
-        ).pack(fill="x", pady=(0, 10))
+        ).pack(fill="x", pady=(0, 8))
 
         # Card 1: Step 1 (Get API) -> Step 2 (Paste key / Base URL) -> Step 3 (Test & load models)
-        c1, b1 = _make_card(f, title=self._t("wiz_s2_card_key"), pad=(15, 11))
-        c1.pack(fill="x", pady=(0, 10))
+        c1, b1 = _make_card(f, title=self._t("wiz_s2_card_key"), pad=(14, 9))
+        c1.pack(fill="x", pady=(0, 8))
         b1.columnconfigure(0, weight=1)
 
         # Sub-step 1: Open provider page
         s1_row = tk.Frame(b1, bg=BG_CARD)
-        s1_row.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        s1_row.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         tk.Label(
             s1_row,
             text=self._t("wiz_p3_step1_ollama" if is_ollama else "wiz_p3_step1"),
@@ -3521,7 +3537,7 @@ class SetupWizardWindow:
             fg=INK_PRIMARY,
             anchor="w",
             justify="left",
-            wraplength=self._s(430),
+            wraplength=self._s(500),
         ).pack(side="left", fill="x", expand=True)
         _FlatButton(
             s1_row,
@@ -3529,7 +3545,7 @@ class SetupWizardWindow:
             command=lambda: webbrowser.open(PROVIDER_API_URLS.get(self._provider, PROVIDER_API_URLS["gemini"])),
             variant="secondary",
             padx=12,
-            pady=5,
+            pady=4,
             font_size=8,
             bold=True,
         ).pack(side="right", padx=(10, 0))
@@ -3542,14 +3558,14 @@ class SetupWizardWindow:
             bg=BG_CARD,
             fg=INK_PRIMARY,
             anchor="w",
-        ).grid(row=1, column=0, sticky="w", pady=(2, 4))
+        ).grid(row=1, column=0, sticky="w", pady=(1, 3))
 
         self._wiz_key_var = tk.StringVar(value=str(pcfg.get("api_key") or ("ollama" if is_ollama else "")))
         self._wiz_url_var = tk.StringVar(value=str(pcfg.get("base_url") or "http://localhost:11434/v1"))
         self._wiz_show_var = tk.BooleanVar(value=self._show_key)
 
         input_row = tk.Frame(b1, bg=BG_CARD)
-        input_row.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        input_row.grid(row=2, column=0, sticky="ew", pady=(0, 6))
         input_row.columnconfigure(0, weight=1)
 
         if is_ollama:
@@ -3580,7 +3596,7 @@ class SetupWizardWindow:
 
         # Sub-step 3: Test connection & load models
         s3_row = tk.Frame(b1, bg=BG_CARD)
-        s3_row.grid(row=3, column=0, sticky="ew", pady=(2, 2))
+        s3_row.grid(row=3, column=0, sticky="ew", pady=(1, 1))
         tk.Label(
             s3_row,
             text=self._t("wiz_p3_step3"),
@@ -3610,17 +3626,17 @@ class SetupWizardWindow:
             font=(UI_FONT, 8, "bold" if self._test_kind == "ok" else "normal"),
             bg=BG_CARD,
             fg=msg_color,
-            wraplength=self._s(580),
+            wraplength=self._s(660),
             justify="left",
             anchor="w",
         )
-        self._wiz_test_lbl.grid(row=4, column=0, sticky="w", pady=(4, 0))
+        self._wiz_test_lbl.grid(row=4, column=0, sticky="w", pady=(3, 0))
 
         # Card 2: Model selection right below + Free-tier training warning
         c2, b2 = _make_card(
             f,
             title=self._t("ai_card_model"),
-            pad=(15, 11),
+            pad=(14, 9),
             header_right=lambda r: _FlatButton(
                 r,
                 text=self._t("btn_refresh_models"),
@@ -3635,15 +3651,15 @@ class SetupWizardWindow:
         b2.columnconfigure(1, weight=1)
 
         tk.Label(b2, text=self._t("ai_lbl_model"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
-            row=0, column=0, sticky="w", pady=4
+            row=0, column=0, sticky="w", pady=3
         )
         self._wiz_model_var = tk.StringVar(value=parse_model_id(pcfg.get("model", "")))
         self._wiz_model_combo = ttk.Combobox(b2, textvariable=self._wiz_model_var)
-        self._wiz_model_combo.grid(row=0, column=1, sticky="ew", pady=4, padx=(10, 0))
+        self._wiz_model_combo.grid(row=0, column=1, sticky="ew", pady=3, padx=(10, 0))
         self._wiz_model_combo.bind("<<ComboboxSelected>>", self._on_wiz_model_selected)
 
         tier_row = tk.Frame(b2, bg=BG_CARD)
-        tier_row.grid(row=1, column=1, sticky="w", padx=(10, 0), pady=(2, 2))
+        tier_row.grid(row=1, column=1, sticky="w", padx=(10, 0), pady=(1, 1))
         tk.Label(tier_row, text=self._t("ai_filter"), font=(UI_FONT, 8), bg=BG_CARD, fg=INK_MUTED).pack(
             side="left", padx=(0, 8)
         )
@@ -3669,15 +3685,15 @@ class SetupWizardWindow:
             font=(UI_FONT, 8),
             bg=BG_CARD,
             fg=INK_MUTED,
-            wraplength=self._s(500),
+            wraplength=self._s(580),
             justify="left",
             anchor="w",
-        ).grid(row=2, column=1, sticky="w", padx=(10, 0), pady=(2, 0))
+        ).grid(row=2, column=1, sticky="w", padx=(10, 0), pady=(1, 0))
 
         # Prominent amber privacy warning: free-tier models may train on user data
         if not is_ollama:
             warn_box = tk.Frame(b2, bg="#FDE68A", padx=1, pady=1)
-            warn_box.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+            warn_box.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(7, 0))
             warn_inner = tk.Frame(warn_box, bg="#FFFBEB")
             warn_inner.pack(fill="both", expand=True)
             tk.Frame(warn_inner, bg="#D97706", width=3).pack(side="left", fill="y")
@@ -3689,9 +3705,9 @@ class SetupWizardWindow:
                 fg="#92400E",
                 anchor="w",
                 justify="left",
-                wraplength=self._s(575),
-                padx=10,
-                pady=7,
+                wraplength=self._s(660),
+                padx=9,
+                pady=6,
             ).pack(side="left", fill="x", expand=True)
 
         self._refresh_step_model_widgets()
