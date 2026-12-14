@@ -5,6 +5,21 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.7.7] — 2026-12-14
+
+### Improved
+- **Beginner-Friendly Setup Wizard (`src/ui.py`, `src/ui_i18n.py`):**
+  - Split AI configuration into two dedicated, jargon-free steps: Step 2 (4 clickable provider cards with plain-language badges and privacy notes) and Step 3 (linear 1–2–3 flow: prominent "Get API Key ↗" button, key input + Paste/Show, "Test connection & load models", and model picker right below).
+  - Added a clear amber privacy callout on cloud providers noting that free-tier models may train AI on submitted text while Paid APIs and Local Ollama do not.
+  - Simplified Step 1 (clean native language names), Step 4 (calm closed-Outlook guidance, fixed `AI Digest` folder), Step 5 (friendly schedule presets and clear Registry Editor confirmation note for 1-click Outlook links), and Step 6 (single non-contradictory next-step option + localized `wiz_no_digest_yet`).
+- **Simplified Control Center Across All 5 Tabs (`src/ui.py`, `src/ui_i18n.py`):**
+  - Made Home summary tiles clickable to jump straight to Provider / Outlook / Schedule, added a quick setup banner when AI is not connected yet, and localized Outlook open-folder dialogs.
+  - Added provider tagline and amber free-tier privacy callout on the Provider tab.
+  - Promoted "Enable 1-click email opening" above advanced settings and introduced clean collapsible sections (`_make_collapsible_card`) for advanced Outlook filters and Schedule timers.
+  - Separated Language (with clean native names) and optional AI Sorting Rules into distinct cards on the Criteria tab and added `_safe_ui()` guards for background callbacks.
+
+---
+
 ## [0.7.6] — 2026-12-13
 
 ### Security & Reliability

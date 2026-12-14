@@ -446,6 +446,85 @@ def _make_card(
     return outer, body
 
 
+def _lang_code_to_native(code: str) -> str:
+    label = LANG_CODE_TO_LABEL.get(normalize_lang_code(code), LANGUAGE_CHOICES[0][1])
+    return label.split("—", 1)[-1].strip() if "—" in label else label
+
+
+_NATIVE_TO_LANG_CODE: Dict[str, str] = {
+    (lbl.split("—", 1)[-1].strip() if "—" in lbl else lbl): code for code, lbl in LANGUAGE_CHOICES
+}
+_NATIVE_LANG_LABELS: List[str] = [
+    (lbl.split("—", 1)[-1].strip() if "—" in lbl else lbl) for _, lbl in LANGUAGE_CHOICES
+]
+
+
+def _resolve_lang_from_ui(val: str) -> str:
+    s = (val or "").strip()
+    if s in _NATIVE_TO_LANG_CODE:
+        return _NATIVE_TO_LANG_CODE[s]
+    return normalize_lang_code(s)
+
+
+def _make_collapsible_card(
+    parent: tk.Misc,
+    title: str,
+    pad: Tuple[int, int] = (15, 11),
+    expanded: bool = False,
+) -> Tuple[tk.Frame, tk.Frame]:
+    """Bordered card with a clickable header that hides advanced controls until needed."""
+    outer = tk.Frame(parent, bg=BORDER, padx=1, pady=1, bd=0, highlightthickness=0)
+    inner = tk.Frame(outer, bg=BG_CARD, bd=0, highlightthickness=0)
+    inner.pack(fill="both", expand=True)
+
+    state = {"open": bool(expanded)}
+
+    hdr = tk.Frame(inner, bg=BG_CARD, padx=pad[0], pady=9, cursor="hand2")
+    hdr.pack(fill="x")
+    lbl_var = tk.StringVar(value=("▾  " if state["open"] else "▸  ") + title)
+    lbl = tk.Label(
+        hdr,
+        textvariable=lbl_var,
+        font=(UI_FONT, 9, "bold"),
+        bg=BG_CARD,
+        fg=INK_BODY,
+        anchor="w",
+        cursor="hand2",
+    )
+    lbl.pack(fill="x")
+
+    sep = tk.Frame(inner, bg="#EDF2F7", height=1)
+    body = tk.Frame(inner, bg=BG_CARD, padx=pad[0], pady=pad[1])
+    if state["open"]:
+        sep.pack(fill="x")
+        body.pack(fill="both", expand=True)
+
+    def _toggle(_e: Any = None) -> None:
+        state["open"] = not state["open"]
+        lbl_var.set(("▾  " if state["open"] else "▸  ") + title)
+        if state["open"]:
+            sep.pack(fill="x")
+            body.pack(fill="both", expand=True)
+        else:
+            body.pack_forget()
+            sep.pack_forget()
+
+    def _enter(_e: Any = None) -> None:
+        hdr.configure(bg=BG_SUBTLE)
+        lbl.configure(bg=BG_SUBTLE, fg=BRAND_NAVY)
+
+    def _leave(_e: Any = None) -> None:
+        hdr.configure(bg=BG_CARD)
+        lbl.configure(bg=BG_CARD, fg=INK_BODY)
+
+    for w in (hdr, lbl):
+        w.bind("<Button-1>", _toggle)
+        w.bind("<Enter>", _enter)
+        w.bind("<Leave>", _leave)
+
+    return outer, body
+
+
 def _make_page_header(parent: tk.Misc, title: str, subtitle: str) -> tk.Frame:
     hdr = tk.Frame(parent, bg=BG_CANVAS)
     tk.Label(
@@ -579,8 +658,15 @@ class SettingsWindow:
     def _t(self, key: str, **kw: Any) -> str:
         return tr(self._lang, key, **kw)
 
+    def _safe_ui(self, fn: Callable[[], None]) -> None:
+        try:
+            if self.root.winfo_exists():
+                self.root.after(0, fn)
+        except Exception:
+            pass
+
     def _on_language_changed(self, _event: Any = None) -> None:
-        new_lang = normalize_lang_code(self.lang_var.get())
+        new_lang = _resolve_lang_from_ui(self.lang_var.get())
         if new_lang == self._lang:
             return
         try:
@@ -1085,6 +1171,49 @@ class SettingsWindow:
             font_size=8,
         ).pack(side="left")
 
+        # Hidden setup prompt banner (shown only when AI is not configured yet)
+        self.setup_banner = tk.Frame(f, bg=BRAND_ACCENT, padx=1, pady=1)
+        sb_inner = tk.Frame(self.setup_banner, bg="#F0F9FF", padx=12, pady=9)
+        sb_inner.pack(fill="both", expand=True)
+        sb_left = tk.Frame(sb_inner, bg="#F0F9FF")
+        sb_left.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            sb_left,
+            text=self._t("home_setup_title"),
+            font=(UI_FONT, 9, "bold"),
+            bg="#F0F9FF",
+            fg=BRAND_NAVY,
+            anchor="w",
+        ).pack(anchor="w")
+        tk.Label(
+            sb_left,
+            text=self._t("home_setup_sub"),
+            font=(UI_FONT, 8),
+            bg="#F0F9FF",
+            fg=INK_BODY,
+            anchor="w",
+        ).pack(anchor="w")
+        sb_right = tk.Frame(sb_inner, bg="#F0F9FF")
+        sb_right.pack(side="right", padx=(10, 0))
+        _FlatButton(
+            sb_right,
+            text=self._t("btn_setup_wizard"),
+            command=self._launch_setup_wizard,
+            variant="primary",
+            padx=12,
+            pady=5,
+            font_size=8,
+        ).pack(side="left", padx=(0, 6))
+        _FlatButton(
+            sb_right,
+            text=self._t("nav_ai"),
+            command=lambda: self._select_page("ai"),
+            variant="secondary",
+            padx=10,
+            pady=5,
+            font_size=8,
+        ).pack(side="left")
+
         # Action card
         act_card, act_body = _make_card(f, title=self._t("home_check_card"), pad=(13, 10))
         self._home_act_card = act_card
@@ -1148,21 +1277,12 @@ class SettingsWindow:
             quick_row,
             text=self._t("btn_open_digest"),
             command=self._open_digest_async,
-            variant="subtle",
-            padx=10,
+            variant="secondary",
+            padx=11,
             pady=4,
+            bold=True,
         )
-        self.btn_open_digest.pack(side="left", padx=(0, 6))
-
-        self.btn_preview = _FlatButton(
-            quick_row,
-            text=self._t("btn_preview"),
-            command=lambda: self._run_now_async(offline_preview=True, ignore_seen=True),
-            variant="subtle",
-            padx=10,
-            pady=4,
-        )
-        self.btn_preview.pack(side="left", padx=(0, 6))
+        self.btn_open_digest.pack(side="left")
 
         _FlatButton(
             quick_row,
@@ -1171,9 +1291,21 @@ class SettingsWindow:
             variant="subtle",
             padx=10,
             pady=4,
-        ).pack(side="left")
+            font_size=8,
+        ).pack(side="right")
 
-        # 3-tile configuration summary strip
+        self.btn_preview = _FlatButton(
+            quick_row,
+            text=self._t("btn_preview"),
+            command=lambda: self._run_now_async(offline_preview=True, ignore_seen=True),
+            variant="subtle",
+            padx=10,
+            pady=4,
+            font_size=8,
+        )
+        self.btn_preview.pack(side="right", padx=(0, 6))
+
+        # 3-tile clickable configuration summary strip (clicking a tile jumps directly to that tab)
         tiles_row = tk.Frame(f, bg=BG_CANVAS)
         tiles_row.pack(fill="x", pady=(0, 9))
         tiles_row.columnconfigure(0, weight=1, uniform="tile")
@@ -1187,24 +1319,28 @@ class SettingsWindow:
         self.tile_sc_var = tk.StringVar()
         self.tile_sc_sub_var = tk.StringVar()
 
-        for col_idx, (eyebrow, main_var, sub_var, pad_r) in enumerate(
+        for col_idx, (eyebrow, main_var, sub_var, pad_r, target_page) in enumerate(
             [
-                (self._t("tile_ai"), self.tile_ai_var, self.tile_ai_sub_var, (0, 5)),
-                (self._t("tile_ol"), self.tile_ol_var, self.tile_ol_sub_var, (3, 3)),
-                (self._t("tile_sc"), self.tile_sc_var, self.tile_sc_sub_var, (5, 0)),
+                (self._t("tile_ai"), self.tile_ai_var, self.tile_ai_sub_var, (0, 5), "ai"),
+                (self._t("tile_ol"), self.tile_ol_var, self.tile_ol_sub_var, (3, 3), "outlook"),
+                (self._t("tile_sc"), self.tile_sc_var, self.tile_sc_sub_var, (5, 0), "schedule"),
             ]
         ):
             t_outer, t_body = _make_card(tiles_row, pad=(10, 8))
             t_outer.grid(row=0, column=col_idx, sticky="nsew", padx=pad_r)
-            tk.Label(
+            t_outer.configure(cursor="hand2")
+            t_body.configure(cursor="hand2")
+            l_eye = tk.Label(
                 t_body,
                 text=eyebrow,
                 font=(UI_FONT, 7, "bold"),
                 bg=BG_CARD,
                 fg=INK_MUTED,
                 anchor="w",
-            ).pack(anchor="w")
-            tk.Label(
+                cursor="hand2",
+            )
+            l_eye.pack(anchor="w")
+            l_main = tk.Label(
                 t_body,
                 textvariable=main_var,
                 font=(UI_FONT, 9, "bold"),
@@ -1213,8 +1349,10 @@ class SettingsWindow:
                 anchor="w",
                 wraplength=self._s(190),
                 justify="left",
-            ).pack(anchor="w", pady=(2, 0))
-            tk.Label(
+                cursor="hand2",
+            )
+            l_main.pack(anchor="w", pady=(2, 0))
+            l_sub = tk.Label(
                 t_body,
                 textvariable=sub_var,
                 font=(UI_FONT, 8),
@@ -1223,7 +1361,14 @@ class SettingsWindow:
                 anchor="w",
                 wraplength=self._s(190),
                 justify="left",
-            ).pack(anchor="w", pady=(1, 0))
+                cursor="hand2",
+            )
+            l_sub.pack(anchor="w", pady=(1, 0))
+
+            for w in (t_outer, t_body, l_eye, l_main, l_sub):
+                w.bind("<Button-1>", lambda _e, pg=target_page: self._select_page(pg))
+                w.bind("<Enter>", lambda _e, box=t_outer: box.configure(bg=BRAND_ACCENT))
+                w.bind("<Leave>", lambda _e, box=t_outer: box.configure(bg=BORDER))
 
         # Run history card
         hist_card, hist_body = _make_card(
@@ -1356,6 +1501,14 @@ class SettingsWindow:
         self.tile_ol_sub_var.set(self._t("tile_hours_folder", h=hours, f=folder))
         self.tile_sc_var.set(times)
         self.tile_sc_sub_var.set(on_start)
+
+        # Show helpful setup banner on Home when no AI provider key is configured yet
+        has_key = prov == "openai_compatible" or bool(str(cfg.get("providers", {}).get(prov, {}).get("api_key") or "").strip())
+        if not has_key:
+            if not self.setup_banner.winfo_ismapped():
+                self.setup_banner.pack(fill="x", pady=(0, 9), before=self._home_act_card)
+        elif self.setup_banner.winfo_ismapped():
+            self.setup_banner.pack_forget()
         self._refresh_history_table()
 
     def _open_digest_async(self) -> None:
@@ -1370,14 +1523,9 @@ class SettingsWindow:
                     selected_stores=ol.get("selected_stores") or None,
                 )
                 if not opened:
-                    self.root.after(
-                        0,
-                        lambda: messagebox.showinfo(
-                            APP_NAME, "Папку AI Digest ще не створено. Спочатку запустіть перевірку пошти."
-                        ),
-                    )
+                    self._safe_ui(lambda: messagebox.showinfo(APP_NAME, self._t("wiz_no_digest_yet")))
             except Exception as exc:
-                self.root.after(0, lambda e=str(exc): messagebox.showerror(APP_NAME, f"Не вдалося відкрити Outlook: {e}"))
+                self._safe_ui(lambda e=str(exc): messagebox.showerror(APP_NAME, self._t("err_open_outlook", err=e)))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1417,17 +1565,31 @@ class SettingsWindow:
             b1,
             text=self._t("btn_get_api"),
             command=self._open_provider_api_page,
-            variant="subtle",
+            variant="secondary",
             padx=12,
             pady=5,
+            bold=True,
         )
         self.btn_get_api.grid(row=0, column=2, sticky="ew", pady=6, padx=(8, 0))
 
+        self.prov_tagline_var = tk.StringVar()
+        self.prov_tagline_lbl = tk.Label(
+            b1,
+            textvariable=self.prov_tagline_var,
+            font=(UI_FONT, 8),
+            bg=BG_CARD,
+            fg=INK_MUTED,
+            anchor="w",
+            justify="left",
+            wraplength=self._s(460),
+        )
+        self.prov_tagline_lbl.grid(row=1, column=1, columnspan=2, sticky="w", padx=(12, 0), pady=(0, 4))
+
         tk.Label(b1, text=self._t("ai_lbl_key"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
-            row=1, column=0, sticky="w", pady=6
+            row=2, column=0, sticky="w", pady=6
         )
         key_frame = tk.Frame(b1, bg=BG_CARD)
-        key_frame.grid(row=1, column=1, columnspan=2, sticky="ew", pady=6, padx=(12, 0))
+        key_frame.grid(row=2, column=1, columnspan=2, sticky="ew", pady=6, padx=(12, 0))
         key_frame.columnconfigure(0, weight=1)
 
         self.api_key_var = tk.StringVar()
@@ -1459,7 +1621,7 @@ class SettingsWindow:
         self.base_url_entry = ttk.Entry(b1, textvariable=self.base_url_var)
 
         test_frame = tk.Frame(b1, bg=BG_CARD)
-        test_frame.grid(row=3, column=1, columnspan=2, sticky="w", padx=(12, 0), pady=(8, 2))
+        test_frame.grid(row=4, column=1, columnspan=2, sticky="w", padx=(12, 0), pady=(8, 2))
         self.btn_test_ai = _FlatButton(
             test_frame,
             text=self._t("btn_test_ai"),
@@ -1481,9 +1643,9 @@ class SettingsWindow:
             justify="left",
             anchor="w",
         )
-        self.ai_test_lbl.grid(row=4, column=1, columnspan=2, sticky="w", padx=(12, 0), pady=(4, 0))
+        self.ai_test_lbl.grid(row=5, column=1, columnspan=2, sticky="w", padx=(12, 0), pady=(4, 0))
 
-        # Card 2: Model selection
+        # Card 2: Model selection + clear free-tier privacy notice
         c2, b2 = _make_card(f, title=self._t("ai_card_model"), pad=(16, 13))
         c2.pack(fill="x")
         b2.columnconfigure(1, weight=1)
@@ -1528,16 +1690,23 @@ class SettingsWindow:
             anchor="w",
         ).grid(row=2, column=1, sticky="w", padx=(12, 0), pady=(2, 0))
 
+        # Prominent amber privacy callout for cloud providers (hidden for 100% offline Ollama)
+        self.ai_train_warn_box = tk.Frame(b2, bg="#FDE68A", padx=1, pady=1)
+        warn_inner = tk.Frame(self.ai_train_warn_box, bg="#FFFBEB")
+        warn_inner.pack(fill="both", expand=True)
+        tk.Frame(warn_inner, bg="#D97706", width=3).pack(side="left", fill="y")
         tk.Label(
-            f,
-            text=self._t("ai_privacy_hint"),
+            warn_inner,
+            text=self._t("wiz_free_train_warn"),
             font=(UI_FONT, 8),
-            bg=BG_CANVAS,
-            fg=INK_MUTED,
-            wraplength=self._s(620),
-            justify="left",
+            bg="#FFFBEB",
+            fg="#92400E",
             anchor="w",
-        ).pack(fill="x", pady=(10, 0), padx=2)
+            justify="left",
+            wraplength=self._s(560),
+            padx=10,
+            pady=7,
+        ).pack(side="left", fill="x", expand=True)
 
         self._load_provider_fields(self._current_provider)
 
@@ -1581,9 +1750,9 @@ class SettingsWindow:
         def worker() -> None:
             try:
                 models = fetch_available_models(cfg)
-                self.root.after(0, lambda: self._on_models_loaded(models, None))
+                self._safe_ui(lambda: self._on_models_loaded(models, None))
             except Exception as exc:
-                self.root.after(0, lambda err=str(exc): self._on_models_loaded([], err))
+                self._safe_ui(lambda err=str(exc): self._on_models_loaded([], err))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1610,16 +1779,26 @@ class SettingsWindow:
         self.model_var.set(parse_model_id(p.get("model", "")))
         self.api_key_var.set(p.get("api_key", ""))
         self.base_url_var.set(p.get("base_url", ""))
+        detail_map = {
+            "gemini": "wiz_prov_gemini_badge",
+            "openai": "wiz_prov_openai_badge",
+            "claude": "wiz_prov_claude_badge",
+            "openai_compatible": "wiz_prov_ollama_badge",
+        }
+        self.prov_tagline_var.set(self._t(detail_map.get(pkey, "wiz_prov_gemini_badge")))
+        self.prov_tagline_lbl.configure(fg=SEM_OK if pkey == "gemini" else INK_MUTED)
         if pkey == "openai_compatible":
-            self.base_url_lbl.grid(row=2, column=0, sticky="w", pady=6)
-            self.base_url_entry.grid(row=2, column=1, columnspan=2, sticky="ew", pady=6, padx=(12, 0))
+            self.base_url_lbl.grid(row=3, column=0, sticky="w", pady=6)
+            self.base_url_entry.grid(row=3, column=1, columnspan=2, sticky="ew", pady=6, padx=(12, 0))
+            self.ai_train_warn_box.grid_forget()
         else:
             self.base_url_lbl.grid_forget()
             self.base_url_entry.grid_forget()
+            self.ai_train_warn_box.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         self._loaded_models = []
         self.model_combo["values"] = []
         self.model_tier_var.set("all")
-        self.model_hint_var.set(MODEL_HINTS.get(pkey, ""))
+        self.model_hint_var.set(self._t("wiz_p3_model_default_tip"))
         self.ai_test_lbl.configure(text="")
 
     def _on_provider_changed(self, _event: Any = None) -> None:
@@ -1704,9 +1883,47 @@ class SettingsWindow:
         self.digest_folder_var = tk.StringVar(value=ol_cfg.get("digest_folder_name", "AI Digest"))
         ttk.Entry(dest_frame, textvariable=self.digest_folder_var, width=18).grid(row=0, column=1)
 
-        # Card 3: Depth & Filters
-        c3, b3 = _make_card(f, title=self._t("ol_card_filters"), pad=(16, 14))
-        c3.pack(fill="x", pady=(0, 12))
+        # Card 3: One-click email opening (Outlook Trusted Protocols — placed prominently above advanced filters)
+        c4, b4 = _make_card(
+            f,
+            title=self._t("wiz_s5_card_trust"),
+            subtitle=self._t("wiz_s5_trust_simple"),
+            pad=(16, 12),
+        )
+        c4.pack(fill="x", pady=(0, 12))
+
+        trust_row = tk.Frame(b4, bg=BG_CARD)
+        trust_row.pack(fill="x")
+        _FlatButton(
+            trust_row,
+            text=self._t("btn_trust_enable_simple"),
+            command=self._apply_trust_protocol,
+            variant="secondary",
+            padx=12,
+            pady=5,
+            bold=True,
+        ).pack(side="left")
+        _FlatButton(
+            trust_row,
+            text=self._t("btn_trust_remove"),
+            command=self._remove_trust_protocol,
+            variant="subtle",
+            padx=12,
+            pady=5,
+        ).pack(side="left", padx=(8, 0))
+        self.trust_status_lbl = tk.Label(
+            trust_row,
+            text="",
+            font=(UI_FONT, 8, "bold"),
+            padx=10,
+            pady=4,
+        )
+        self.trust_status_lbl.pack(side="right")
+        self._refresh_trust_status()
+
+        # Card 4: Collapsible Advanced Filters (collapsed by default to keep UI clean)
+        c3, b3 = _make_collapsible_card(f, title=self._t("ol_adv_toggle"), pad=(16, 12), expanded=False)
+        c3.pack(fill="x")
         b3.columnconfigure(1, weight=1)
 
         lim_frame = tk.Frame(b3, bg=BG_CARD)
@@ -1741,44 +1958,6 @@ class SettingsWindow:
         )
         self.exclude_senders_var = tk.StringVar(value=", ".join(ol_cfg.get("exclude_senders", [])))
         ttk.Entry(b3, textvariable=self.exclude_senders_var).grid(row=2, column=1, sticky="ew", pady=4, padx=(12, 0))
-
-        # Card 4: Protocol trust
-        c4, b4 = _make_card(
-            f,
-            title=self._t("ol_card_trust"),
-            subtitle=self._t("ol_card_trust_sub"),
-            pad=(16, 12),
-        )
-        c4.pack(fill="x")
-
-        trust_row = tk.Frame(b4, bg=BG_CARD)
-        trust_row.pack(fill="x")
-        _FlatButton(
-            trust_row,
-            text=self._t("btn_trust_apply"),
-            command=self._apply_trust_protocol,
-            variant="secondary",
-            padx=12,
-            pady=5,
-            bold=True,
-        ).pack(side="left")
-        _FlatButton(
-            trust_row,
-            text=self._t("btn_trust_remove"),
-            command=self._remove_trust_protocol,
-            variant="subtle",
-            padx=12,
-            pady=5,
-        ).pack(side="left", padx=(8, 0))
-        self.trust_status_lbl = tk.Label(
-            trust_row,
-            text="",
-            font=(UI_FONT, 8, "bold"),
-            padx=10,
-            pady=4,
-        )
-        self.trust_status_lbl.pack(side="right")
-        self._refresh_trust_status()
 
     def _refresh_trust_status(self) -> None:
         if is_aimail_protocol_trusted():
@@ -1826,28 +2005,18 @@ class SettingsWindow:
             style="Card.TCheckbutton",
         ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
 
-        tk.Label(b1, text=self._t("sc_lbl_delay"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+        tk.Label(b1, text=self._t("wiz_s5_sched_lbl"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
             row=1, column=0, sticky="w", pady=6
         )
-        self.delay_var = tk.StringVar(value=str(sc.get("outlook_start_delay_sec", 45)))
-        ttk.Entry(b1, textvariable=self.delay_var, width=10).grid(row=1, column=1, sticky="w", pady=6, padx=(12, 0))
-
-        tk.Label(b1, text=self._t("sc_lbl_times"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
-            row=2, column=0, sticky="w", pady=6
-        )
         self.times_var = tk.StringVar(value=", ".join(sc.get("times", ["09:00", "17:00"])))
-        ttk.Entry(b1, textvariable=self.times_var).grid(row=2, column=1, sticky="ew", pady=6, padx=(12, 0))
-
-        tk.Label(b1, text=self._t("sc_lbl_interval"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
-            row=3, column=0, sticky="w", pady=6
-        )
-        self.min_interval_var = tk.StringVar(value=str(sc.get("min_interval_minutes", 30)))
-        ttk.Entry(b1, textvariable=self.min_interval_var, width=10).grid(
-            row=3, column=1, sticky="w", pady=6, padx=(12, 0)
-        )
+        ttk.Combobox(
+            b1,
+            textvariable=self.times_var,
+            values=["09:00, 17:00", "09:00, 13:00, 17:00", "09:00", ""],
+        ).grid(row=1, column=1, sticky="ew", pady=6, padx=(12, 0))
 
         c2, b2 = _make_card(f, title=self._t("sc_card_win"), pad=(16, 14))
-        c2.pack(fill="x")
+        c2.pack(fill="x", pady=(0, 12))
 
         self.autostart_var = tk.BooleanVar(value=bool(sc.get("autostart_windows", True)))
         ttk.Checkbutton(
@@ -1858,7 +2027,7 @@ class SettingsWindow:
         ).pack(anchor="w")
         tk.Label(
             b2,
-            text=self._t("sc_autostart_hint"),
+            text=self._t("wiz_s5_autostart_simple"),
             font=(UI_FONT, 8),
             bg=BG_CARD,
             fg=INK_MUTED,
@@ -1886,6 +2055,25 @@ class SettingsWindow:
             justify="left",
         ).pack(anchor="w", pady=(3, 0), padx=(22, 0))
 
+        # Collapsible advanced timing knobs (hidden by default)
+        c3, b3 = _make_collapsible_card(f, title=self._t("sc_adv_toggle"), pad=(16, 12), expanded=False)
+        c3.pack(fill="x")
+        b3.columnconfigure(1, weight=1)
+
+        tk.Label(b3, text=self._t("sc_lbl_delay"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+            row=0, column=0, sticky="w", pady=5
+        )
+        self.delay_var = tk.StringVar(value=str(sc.get("outlook_start_delay_sec", 45)))
+        ttk.Entry(b3, textvariable=self.delay_var, width=10).grid(row=0, column=1, sticky="w", pady=5, padx=(12, 0))
+
+        tk.Label(b3, text=self._t("sc_lbl_interval"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+            row=1, column=0, sticky="w", pady=5
+        )
+        self.min_interval_var = tk.StringVar(value=str(sc.get("min_interval_minutes", 30)))
+        ttk.Entry(b3, textvariable=self.min_interval_var, width=10).grid(
+            row=1, column=1, sticky="w", pady=5, padx=(12, 0)
+        )
+
     # -----------------------------------------------------------------------
     # Page 5: Prompt & Criteria
     # -----------------------------------------------------------------------
@@ -1897,52 +2085,52 @@ class SettingsWindow:
             f,
             self._t("pr_title"),
             self._t("pr_sub"),
-        ).pack(fill="x", pady=(0, 14))
+        ).pack(fill="x", pady=(0, 12))
 
-        c1, b1 = _make_card(f, pad=(16, 14))
-        c1.pack(fill="both", expand=True)
-        b1.columnconfigure(0, weight=1)
-        b1.rowconfigure(2, weight=1)
-
-        top = tk.Frame(b1, bg=BG_CARD)
-        top.grid(row=0, column=0, sticky="ew", pady=(0, 10))
-        tk.Label(top, text=self._t("pr_lbl_lang"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).pack(side="left")
+        # Card 1: Clean dedicated Language card
+        c_lang, b_lang = _make_card(f, title=self._t("pr_card_lang"), pad=(16, 11))
+        c_lang.pack(fill="x", pady=(0, 11))
+        lang_row = tk.Frame(b_lang, bg=BG_CARD)
+        lang_row.pack(fill="x")
+        tk.Label(lang_row, text=self._t("pr_lbl_lang"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).pack(side="left")
         cur_lang = normalize_lang_code(pr.get("language", self._lang))
-        self.lang_var = tk.StringVar(value=LANG_CODE_TO_LABEL.get(cur_lang, LANGUAGE_CHOICES[0][1]))
+        self.lang_var = tk.StringVar(value=_lang_code_to_native(cur_lang))
         lang_combo = ttk.Combobox(
-            top,
+            lang_row,
             textvariable=self.lang_var,
-            values=[lbl for _, lbl in LANGUAGE_CHOICES],
+            values=_NATIVE_LANG_LABELS,
             state="readonly",
             width=22,
         )
-        lang_combo.pack(side="left", padx=(8, 0))
+        lang_combo.pack(side="left", padx=(10, 0))
         lang_combo.bind("<<ComboboxSelected>>", self._on_language_changed)
 
-        _FlatButton(
-            top,
-            text=self._t("btn_reset_prompt"),
-            command=self._reset_prompt,
-            variant="subtle",
-            padx=12,
-            pady=4,
-        ).pack(side="right")
-
-        tk.Label(
-            b1,
-            text=self._t("pr_lbl_instr"),
-            font=(UI_FONT, 8),
-            bg=BG_CARD,
-            fg=INK_MUTED,
-            anchor="w",
-        ).grid(row=1, column=0, sticky="w", pady=(0, 6))
+        # Card 2: Optional AI sorting rules
+        c1, b1 = _make_card(
+            f,
+            title=self._t("pr_card_rules"),
+            subtitle=self._t("pr_rules_hint"),
+            pad=(16, 12),
+            header_right=lambda r: _FlatButton(
+                r,
+                text=self._t("btn_reset_prompt"),
+                command=self._reset_prompt,
+                variant="subtle",
+                padx=11,
+                pady=4,
+                font_size=8,
+            ).pack(),
+        )
+        c1.pack(fill="both", expand=True)
+        b1.columnconfigure(0, weight=1)
+        b1.rowconfigure(0, weight=1)
 
         txt_border = tk.Frame(b1, bg=BORDER_INPUT, padx=1, pady=1)
-        txt_border.grid(row=2, column=0, sticky="nsew")
+        txt_border.grid(row=0, column=0, sticky="nsew")
         self.prompt_text = scrolledtext.ScrolledText(
             txt_border,
             wrap="word",
-            height=14,
+            height=12,
             font=(UI_FONT, 9),
             bg=BG_CARD,
             fg=INK_PRIMARY,
@@ -1969,9 +2157,10 @@ class SettingsWindow:
         def worker() -> None:
             try:
                 stores = list_stores()
-                self.root.after(0, lambda: self._populate_stores(stores, None))
+                self._safe_ui(lambda: self._populate_stores(stores, None))
             except Exception as exc:
-                self.root.after(0, lambda err=str(exc): self._populate_stores([], err))
+                logger.debug("SettingsWindow list_stores() failed: %s", exc)
+                self._safe_ui(lambda err=str(exc): self._populate_stores([], err))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1980,27 +2169,23 @@ class SettingsWindow:
             child.destroy()
         self.store_vars.clear()
 
-        if err:
+        if err or not stores:
+            info_box = tk.Frame(self.stores_frame, bg="#BAE6FD", padx=1, pady=1)
+            info_box.pack(fill="x")
             tk.Label(
-                self.stores_frame,
-                text=self._t("ol_read_err", err=err),
-                font=(UI_FONT, 9),
-                bg=BG_CARD,
-                fg=SEM_ERR,
-                wraplength=560,
+                info_box,
+                text=self._t("wiz_s4_closed_friendly"),
+                font=(UI_FONT, 8),
+                bg="#F0F9FF",
+                fg="#0C4A6E",
+                wraplength=self._s(560),
                 justify="left",
-            ).pack(anchor="w")
+                anchor="w",
+                padx=10,
+                pady=8,
+            ).pack(fill="x")
             return
         self._cached_stores = list(stores)
-        if not stores:
-            tk.Label(
-                self.stores_frame,
-                text=self._t("ol_no_stores"),
-                font=(UI_FONT, 9),
-                bg=BG_CARD,
-                fg=INK_MUTED,
-            ).pack(anchor="w")
-            return
 
         saved = set(self.cfg.get("outlook", {}).get("selected_stores", []))
         names: List[str] = []
@@ -2057,7 +2242,7 @@ class SettingsWindow:
         sc["autostart_windows"] = bool(self.autostart_var.get())
 
         pr = cfg.setdefault("prompt", {})
-        pr["language"] = normalize_lang_code(self.lang_var.get())
+        pr["language"] = _resolve_lang_from_ui(self.lang_var.get())
         pr["custom_instructions"] = self.prompt_text.get("1.0", "end").strip()
 
         upd = cfg.setdefault("updates", {})
@@ -2723,16 +2908,16 @@ class SetupWizardWindow:
     _STEP_KEYS = (
         "wiz_step_lang",
         "wiz_step_ai",
-        "wiz_step_model",
+        "wiz_step_key_model",
         "wiz_step_outlook",
         "wiz_step_schedule",
         "wiz_step_finish",
     )
-    _PROVIDER_DESC_KEYS = {
-        "gemini": "wiz_prov_gemini_desc",
-        "openai": "wiz_prov_openai_desc",
-        "claude": "wiz_prov_claude_desc",
-        "openai_compatible": "wiz_prov_ollama_desc",
+    _PROVIDER_CARD_META = {
+        "gemini": ("wiz_prov_gemini_badge", "wiz_prov_gemini_detail", SEM_OK, SEM_OK_BG),
+        "openai": ("wiz_prov_openai_badge", "wiz_prov_openai_detail", SEM_INFO, "#F0F7FF"),
+        "claude": ("wiz_prov_claude_badge", "wiz_prov_claude_detail", SEM_INFO, "#F0F7FF"),
+        "openai_compatible": ("wiz_prov_ollama_badge", "wiz_prov_ollama_detail", INK_BODY, "#F1F5F9"),
     }
 
     def __init__(self) -> None:
@@ -3154,7 +3339,7 @@ class SetupWizardWindow:
         builders = (
             self._build_step_language,
             self._build_step_provider,
-            self._build_step_model,
+            self._build_step_key_and_model,
             self._build_step_outlook,
             self._build_step_schedule,
             self._build_step_finish,
@@ -3181,14 +3366,15 @@ class SetupWizardWindow:
         for idx, (code, label) in enumerate(LANGUAGE_CHOICES):
             row = idx // 2
             col = idx % 2
+            clean_label = label.split("—", 1)[-1].strip() if "—" in label else label
             ttk.Radiobutton(
                 b1,
-                text=label,
+                text=clean_label,
                 variable=self._wiz_lang_var,
                 value=code,
                 command=lambda c=code: self._on_lang_selected(c),
                 style="Card.TRadiobutton",
-            ).grid(row=row, column=col, sticky="w", padx=(0, 12), pady=3)
+            ).grid(row=row, column=col, sticky="w", padx=(0, 12), pady=4)
 
         c2, b2 = _make_card(f, title=self._t("wiz_s1_privacy_title"), pad=(16, 11))
         c2.pack(fill="x")
@@ -3212,166 +3398,82 @@ class SetupWizardWindow:
         self._rebuild_all_chrome()
 
     # -----------------------------------------------------------------------
-    # Step 2: AI Provider & API Key
+    # Step 2: Choose AI Provider (Simple 1-Choice Cards)
     # -----------------------------------------------------------------------
 
     def _build_step_provider(self, f: tk.Frame) -> None:
         _make_page_header(
             f,
-            self._t("wiz_s2_title"),
-            self._t("wiz_s2_sub"),
-        ).pack(fill="x", pady=(0, 10))
-
-        # Card 1: Choose provider
-        c1, b1 = _make_card(f, title=self._t("wiz_s2_card_prov"), pad=(15, 10))
-        c1.pack(fill="x", pady=(0, 10))
-        b1.columnconfigure(1, weight=1)
+            self._t("wiz_p2_title"),
+            self._t("wiz_p2_sub"),
+        ).pack(fill="x", pady=(0, 12))
 
         self._wiz_prov_var = tk.StringVar(value=self._provider)
-        for row_idx, (pkey, plabel) in enumerate(PROVIDER_LABELS):
-            ttk.Radiobutton(
-                b1,
+
+        for pkey, plabel in PROVIDER_LABELS:
+            is_sel = pkey == self._provider
+            badge_key, detail_key, badge_fg, badge_bg = self._PROVIDER_CARD_META[pkey]
+
+            outer = tk.Frame(
+                f,
+                bg=BRAND_ACCENT if is_sel else BORDER,
+                padx=2 if is_sel else 1,
+                pady=2 if is_sel else 1,
+                cursor="hand2",
+            )
+            outer.pack(fill="x", pady=(0, 8))
+
+            row_shell = tk.Frame(outer, bg=BG_CARD, cursor="hand2")
+            row_shell.pack(fill="both", expand=True)
+
+            if is_sel:
+                tk.Frame(row_shell, bg=BRAND_ACCENT, width=4).pack(side="left", fill="y")
+
+            inner = tk.Frame(row_shell, bg=BG_CARD, padx=13, pady=9, cursor="hand2")
+            inner.pack(side="left", fill="both", expand=True)
+
+            top = tk.Frame(inner, bg=BG_CARD, cursor="hand2")
+            top.pack(fill="x")
+
+            rb = ttk.Radiobutton(
+                top,
                 text=plabel,
                 variable=self._wiz_prov_var,
                 value=pkey,
-                command=self._on_wiz_provider_changed,
+                command=lambda k=pkey: self._select_wiz_provider(k),
                 style="Card.TRadiobutton",
-            ).grid(row=row_idx, column=0, sticky="w", pady=2)
-            desc = self._t(self._PROVIDER_DESC_KEYS[pkey])
-            tk.Label(
-                b1,
-                text=desc,
+            )
+            rb.pack(side="left")
+
+            badge_lbl = tk.Label(
+                top,
+                text=self._t(badge_key),
+                font=(UI_FONT, 8, "bold"),
+                bg=badge_bg,
+                fg=badge_fg,
+                padx=8,
+                pady=2,
+                cursor="hand2",
+            )
+            badge_lbl.pack(side="right")
+
+            detail_lbl = tk.Label(
+                inner,
+                text=self._t(detail_key),
                 font=(UI_FONT, 8),
                 bg=BG_CARD,
-                fg=SEM_OK if pkey == "gemini" else INK_MUTED,
-                anchor="e",
-            ).grid(row=row_idx, column=1, sticky="e", padx=(12, 0), pady=2)
-
-        # Card 2: API Key / Base URL & Connection Check
-        c2, b2 = _make_card(f, title=self._t("wiz_s2_card_key"), pad=(15, 11))
-        c2.pack(fill="x")
-        b2.columnconfigure(1, weight=1)
-
-        pcfg = self.cfg.setdefault("providers", {}).setdefault(self._provider, {})
-        is_ollama = self._provider == "openai_compatible"
-
-        guide_row = tk.Frame(b2, bg=BG_CARD)
-        guide_row.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
-        tk.Label(
-            guide_row,
-            text=self._t("wiz_s2_ollama_guide" if is_ollama else "wiz_s2_key_guide"),
-            font=(UI_FONT, 8),
-            bg=BG_CARD,
-            fg=INK_MUTED,
-            anchor="w",
-            justify="left",
-            wraplength=self._s(450),
-        ).pack(side="left", fill="x", expand=True)
-        _FlatButton(
-            guide_row,
-            text=self._t("btn_get_api"),
-            command=lambda: webbrowser.open(PROVIDER_API_URLS.get(self._provider, PROVIDER_API_URLS["gemini"])),
-            variant="subtle",
-            padx=11,
-            pady=4,
-            font_size=8,
-        ).pack(side="right", padx=(10, 0))
-
-        self._wiz_key_var = tk.StringVar(value=str(pcfg.get("api_key") or ""))
-        self._wiz_url_var = tk.StringVar(value=str(pcfg.get("base_url") or ""))
-        self._wiz_show_var = tk.BooleanVar(value=self._show_key)
-
-        next_row = 1
-        if is_ollama:
-            tk.Label(b2, text="Base URL", font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
-                row=next_row, column=0, sticky="w", pady=5
+                fg=INK_BODY,
+                anchor="w",
+                justify="left",
+                wraplength=self._s(580),
+                cursor="hand2",
             )
-            ttk.Entry(b2, textvariable=self._wiz_url_var).grid(
-                row=next_row, column=1, sticky="ew", pady=5, padx=(12, 0)
-            )
-            next_row += 1
+            detail_lbl.pack(anchor="w", pady=(3, 0), padx=(22, 0))
 
-        tk.Label(b2, text=self._t("ai_lbl_key"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
-            row=next_row, column=0, sticky="w", pady=5
-        )
-        key_frame = tk.Frame(b2, bg=BG_CARD)
-        key_frame.grid(row=next_row, column=1, sticky="ew", pady=5, padx=(12, 0))
-        key_frame.columnconfigure(0, weight=1)
+            for w in (outer, row_shell, inner, top, badge_lbl, detail_lbl):
+                w.bind("<Button-1>", lambda _e, k=pkey: self._select_wiz_provider(k))
 
-        self._wiz_key_entry = ttk.Entry(
-            key_frame,
-            textvariable=self._wiz_key_var,
-            show="" if (self._show_key or is_ollama) else "*",
-        )
-        self._wiz_key_entry.grid(row=0, column=0, sticky="ew")
-
-        _FlatButton(
-            key_frame,
-            text=self._t("btn_paste"),
-            command=self._paste_wiz_api_key,
-            variant="subtle",
-            padx=10,
-            pady=4,
-            font_size=8,
-        ).grid(row=0, column=1, padx=(6, 0))
-
-        if not is_ollama:
-            ttk.Checkbutton(
-                key_frame,
-                text=self._t("chk_show"),
-                variable=self._wiz_show_var,
-                command=self._toggle_wiz_show_key,
-                style="Card.TCheckbutton",
-            ).grid(row=0, column=2, padx=(8, 0))
-        next_row += 1
-
-        test_row = tk.Frame(b2, bg=BG_CARD)
-        test_row.grid(row=next_row, column=1, sticky="w", padx=(12, 0), pady=(8, 2))
-        self._wiz_btn_test = _FlatButton(
-            test_row,
-            text=self._t("btn_test_ai"),
-            command=self._test_wiz_ai_async,
-            variant="secondary",
-            padx=13,
-            pady=5,
-            bold=True,
-        )
-        self._wiz_btn_test.pack(side="left")
-        if self._testing_ai:
-            self._wiz_btn_test.configure(state="disabled")
-        next_row += 1
-
-        msg_color = SEM_OK if self._test_kind == "ok" else (SEM_ERR if self._test_kind == "err" else SEM_INFO)
-        self._wiz_test_lbl = tk.Label(
-            b2,
-            text=self._test_msg,
-            font=(UI_FONT, 8),
-            bg=BG_CARD,
-            fg=msg_color,
-            wraplength=self._s(470),
-            justify="left",
-            anchor="w",
-        )
-        self._wiz_test_lbl.grid(row=next_row, column=1, sticky="w", padx=(12, 0), pady=(4, 0))
-
-    def _toggle_wiz_show_key(self) -> None:
-        self._show_key = bool(self._wiz_show_var.get())
-        self._wiz_key_entry.configure(show="" if self._show_key else "*")
-
-    def _paste_wiz_api_key(self) -> None:
-        try:
-            raw = self.root.clipboard_get()
-        except tk.TclError:
-            return
-        cleaned = "".join(str(raw).split())
-        if cleaned:
-            self._wiz_key_var.set(cleaned)
-            self._wiz_key_entry.focus_set()
-            self._wiz_key_entry.icursor("end")
-
-    def _on_wiz_provider_changed(self) -> None:
-        self._snapshot_step_provider()
-        new_prov = self._wiz_prov_var.get()
+    def _select_wiz_provider(self, new_prov: str) -> None:
         if new_prov == self._provider:
             return
         self._provider = new_prov
@@ -3384,6 +3486,235 @@ class SetupWizardWindow:
         self._model_tier = "all"
         self._render_step()
 
+    def _on_wiz_provider_changed(self) -> None:
+        if hasattr(self, "_wiz_prov_var"):
+            self._select_wiz_provider(self._wiz_prov_var.get())
+
+    # -----------------------------------------------------------------------
+    # Step 3: Get API Key, Test Connection & Pick Model (Linear 1-2-3 Flow)
+    # -----------------------------------------------------------------------
+
+    def _build_step_key_and_model(self, f: tk.Frame) -> None:
+        prov_label = KEY_TO_LABEL.get(self._provider, self._provider)
+        is_ollama = self._provider == "openai_compatible"
+        pcfg = self.cfg.setdefault("providers", {}).setdefault(self._provider, {})
+
+        _make_page_header(
+            f,
+            self._t("wiz_p3_title", provider=prov_label),
+            self._t("wiz_p3_sub"),
+        ).pack(fill="x", pady=(0, 10))
+
+        # Card 1: Step 1 (Get API) -> Step 2 (Paste key / Base URL) -> Step 3 (Test & load models)
+        c1, b1 = _make_card(f, title=self._t("wiz_s2_card_key"), pad=(15, 11))
+        c1.pack(fill="x", pady=(0, 10))
+        b1.columnconfigure(0, weight=1)
+
+        # Sub-step 1: Open provider page
+        s1_row = tk.Frame(b1, bg=BG_CARD)
+        s1_row.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        tk.Label(
+            s1_row,
+            text=self._t("wiz_p3_step1_ollama" if is_ollama else "wiz_p3_step1"),
+            font=(UI_FONT, 9, "bold"),
+            bg=BG_CARD,
+            fg=INK_PRIMARY,
+            anchor="w",
+            justify="left",
+            wraplength=self._s(430),
+        ).pack(side="left", fill="x", expand=True)
+        _FlatButton(
+            s1_row,
+            text=self._t("wiz_p3_btn_ollama" if is_ollama else "wiz_p3_btn_get_api"),
+            command=lambda: webbrowser.open(PROVIDER_API_URLS.get(self._provider, PROVIDER_API_URLS["gemini"])),
+            variant="secondary",
+            padx=12,
+            pady=5,
+            font_size=8,
+            bold=True,
+        ).pack(side="right", padx=(10, 0))
+
+        # Sub-step 2: Paste API key (or Base URL for Ollama)
+        tk.Label(
+            b1,
+            text=self._t("wiz_p3_step2_ollama" if is_ollama else "wiz_p3_step2"),
+            font=(UI_FONT, 9, "bold"),
+            bg=BG_CARD,
+            fg=INK_PRIMARY,
+            anchor="w",
+        ).grid(row=1, column=0, sticky="w", pady=(2, 4))
+
+        self._wiz_key_var = tk.StringVar(value=str(pcfg.get("api_key") or ("ollama" if is_ollama else "")))
+        self._wiz_url_var = tk.StringVar(value=str(pcfg.get("base_url") or "http://localhost:11434/v1"))
+        self._wiz_show_var = tk.BooleanVar(value=self._show_key)
+
+        input_row = tk.Frame(b1, bg=BG_CARD)
+        input_row.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        input_row.columnconfigure(0, weight=1)
+
+        if is_ollama:
+            ttk.Entry(input_row, textvariable=self._wiz_url_var).grid(row=0, column=0, sticky="ew")
+        else:
+            self._wiz_key_entry = ttk.Entry(
+                input_row,
+                textvariable=self._wiz_key_var,
+                show="" if self._show_key else "*",
+            )
+            self._wiz_key_entry.grid(row=0, column=0, sticky="ew")
+            _FlatButton(
+                input_row,
+                text=self._t("btn_paste"),
+                command=self._paste_wiz_api_key,
+                variant="subtle",
+                padx=11,
+                pady=4,
+                font_size=8,
+            ).grid(row=0, column=1, padx=(6, 0))
+            ttk.Checkbutton(
+                input_row,
+                text=self._t("chk_show"),
+                variable=self._wiz_show_var,
+                command=self._toggle_wiz_show_key,
+                style="Card.TCheckbutton",
+            ).grid(row=0, column=2, padx=(8, 0))
+
+        # Sub-step 3: Test connection & load models
+        s3_row = tk.Frame(b1, bg=BG_CARD)
+        s3_row.grid(row=3, column=0, sticky="ew", pady=(2, 2))
+        tk.Label(
+            s3_row,
+            text=self._t("wiz_p3_step3"),
+            font=(UI_FONT, 9, "bold"),
+            bg=BG_CARD,
+            fg=INK_PRIMARY,
+            anchor="w",
+        ).pack(side="left", padx=(0, 10))
+        self._wiz_btn_test = _FlatButton(
+            s3_row,
+            text=self._t("btn_test_ai"),
+            command=self._test_wiz_ai_async,
+            variant="secondary",
+            padx=12,
+            pady=4,
+            font_size=8,
+            bold=True,
+        )
+        self._wiz_btn_test.pack(side="right")
+        if self._testing_ai:
+            self._wiz_btn_test.configure(state="disabled")
+
+        msg_color = SEM_OK if self._test_kind == "ok" else (SEM_ERR if self._test_kind == "err" else SEM_INFO)
+        self._wiz_test_lbl = tk.Label(
+            b1,
+            text=self._test_msg,
+            font=(UI_FONT, 8, "bold" if self._test_kind == "ok" else "normal"),
+            bg=BG_CARD,
+            fg=msg_color,
+            wraplength=self._s(580),
+            justify="left",
+            anchor="w",
+        )
+        self._wiz_test_lbl.grid(row=4, column=0, sticky="w", pady=(4, 0))
+
+        # Card 2: Model selection right below + Free-tier training warning
+        c2, b2 = _make_card(
+            f,
+            title=self._t("ai_card_model"),
+            pad=(15, 11),
+            header_right=lambda r: _FlatButton(
+                r,
+                text=self._t("btn_refresh_models"),
+                command=lambda: self._load_wiz_models_async(force=True),
+                variant="subtle",
+                padx=9,
+                pady=3,
+                font_size=8,
+            ).pack(),
+        )
+        c2.pack(fill="x")
+        b2.columnconfigure(1, weight=1)
+
+        tk.Label(b2, text=self._t("ai_lbl_model"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+            row=0, column=0, sticky="w", pady=4
+        )
+        self._wiz_model_var = tk.StringVar(value=parse_model_id(pcfg.get("model", "")))
+        self._wiz_model_combo = ttk.Combobox(b2, textvariable=self._wiz_model_var)
+        self._wiz_model_combo.grid(row=0, column=1, sticky="ew", pady=4, padx=(10, 0))
+        self._wiz_model_combo.bind("<<ComboboxSelected>>", self._on_wiz_model_selected)
+
+        tier_row = tk.Frame(b2, bg=BG_CARD)
+        tier_row.grid(row=1, column=1, sticky="w", padx=(10, 0), pady=(2, 2))
+        tk.Label(tier_row, text=self._t("ai_filter"), font=(UI_FONT, 8), bg=BG_CARD, fg=INK_MUTED).pack(
+            side="left", padx=(0, 8)
+        )
+        self._wiz_tier_var = tk.StringVar(value=self._model_tier)
+        for val, lbl in (
+            ("all", self._t("filter_all")),
+            ("free", self._t("filter_free")),
+            ("paid", self._t("filter_paid")),
+        ):
+            ttk.Radiobutton(
+                tier_row,
+                text=lbl,
+                variable=self._wiz_tier_var,
+                value=val,
+                command=self._apply_wiz_model_filter,
+                style="Card.TRadiobutton",
+            ).pack(side="left", padx=(0, 12))
+
+        self._wiz_model_hint_var = tk.StringVar(value=self._t("wiz_p3_model_default_tip"))
+        tk.Label(
+            b2,
+            textvariable=self._wiz_model_hint_var,
+            font=(UI_FONT, 8),
+            bg=BG_CARD,
+            fg=INK_MUTED,
+            wraplength=self._s(500),
+            justify="left",
+            anchor="w",
+        ).grid(row=2, column=1, sticky="w", padx=(10, 0), pady=(2, 0))
+
+        # Prominent amber privacy warning: free-tier models may train on user data
+        if not is_ollama:
+            warn_box = tk.Frame(b2, bg="#FDE68A", padx=1, pady=1)
+            warn_box.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+            warn_inner = tk.Frame(warn_box, bg="#FFFBEB")
+            warn_inner.pack(fill="both", expand=True)
+            tk.Frame(warn_inner, bg="#D97706", width=3).pack(side="left", fill="y")
+            tk.Label(
+                warn_inner,
+                text=self._t("wiz_free_train_warn"),
+                font=(UI_FONT, 8),
+                bg="#FFFBEB",
+                fg="#92400E",
+                anchor="w",
+                justify="left",
+                wraplength=self._s(575),
+                padx=10,
+                pady=7,
+            ).pack(side="left", fill="x", expand=True)
+
+        self._refresh_step_model_widgets()
+        if (is_ollama or str(pcfg.get("api_key") or "").strip()) and self._models_fetched_sig != self._current_provider_sig() and not self._models_loading:
+            self._load_wiz_models_async(force=False)
+
+    def _toggle_wiz_show_key(self) -> None:
+        self._show_key = bool(self._wiz_show_var.get())
+        if hasattr(self, "_wiz_key_entry") and self._wiz_key_entry.winfo_exists():
+            self._wiz_key_entry.configure(show="" if self._show_key else "*")
+
+    def _paste_wiz_api_key(self) -> None:
+        try:
+            raw = self.root.clipboard_get()
+        except tk.TclError:
+            return
+        cleaned = "".join(str(raw).split())
+        if cleaned:
+            self._wiz_key_var.set(cleaned)
+            if hasattr(self, "_wiz_key_entry") and self._wiz_key_entry.winfo_exists():
+                self._wiz_key_entry.focus_set()
+                self._wiz_key_entry.icursor("end")
+
     def _current_provider_sig(self) -> Tuple[str, str, str]:
         pcfg = self.cfg.get("providers", {}).get(self._provider, {})
         return (
@@ -3393,7 +3724,7 @@ class SetupWizardWindow:
         )
 
     def _test_wiz_ai_async(self) -> None:
-        self._snapshot_step_provider()
+        self._snapshot_step_key_model()
         cfg = copy.deepcopy(self.cfg)
         sig = self._current_provider_sig()
         self._testing_ai = True
@@ -3436,102 +3767,20 @@ class SetupWizardWindow:
                         self.cfg["providers"][self._provider]["model"] = auto_model
                     self._test_msg = msg
                     self._test_kind = "ok" if ok else "err"
-                    if self._step == 1 and hasattr(self, "_wiz_btn_test") and self._wiz_btn_test.winfo_exists():
-                        self._wiz_btn_test.configure(state="normal")
-                        self._wiz_test_lbl.configure(text=msg, fg=SEM_OK if ok else SEM_ERR)
-                    elif self._step == 2:
+                    if self._step == 2:
+                        if hasattr(self, "_wiz_btn_test") and self._wiz_btn_test.winfo_exists():
+                            self._wiz_btn_test.configure(state="normal")
+                        if hasattr(self, "_wiz_test_lbl") and self._wiz_test_lbl.winfo_exists():
+                            self._wiz_test_lbl.configure(
+                                text=msg,
+                                fg=SEM_OK if ok else SEM_ERR,
+                                font=(UI_FONT, 8, "bold" if ok else "normal"),
+                            )
                         self._refresh_step_model_widgets()
 
             self._safe_ui(_done)
 
         threading.Thread(target=worker, daemon=True).start()
-
-    # -----------------------------------------------------------------------
-    # Step 3: Model Selection
-    # -----------------------------------------------------------------------
-
-    def _build_step_model(self, f: tk.Frame) -> None:
-        _make_page_header(
-            f,
-            self._t("wiz_s3_title"),
-            self._t("wiz_s3_sub"),
-        ).pack(fill="x", pady=(0, 12))
-
-        pcfg = self.cfg.setdefault("providers", {}).setdefault(self._provider, {})
-        c1, b1 = _make_card(
-            f,
-            title=f"{self._t('ai_card_model')} — {KEY_TO_LABEL.get(self._provider, self._provider)}",
-            pad=(16, 13),
-            header_right=lambda r: _FlatButton(
-                r,
-                text=self._t("btn_refresh_models"),
-                command=lambda: self._load_wiz_models_async(force=True),
-                variant="subtle",
-                padx=10,
-                pady=4,
-                font_size=8,
-            ).pack(),
-        )
-        c1.pack(fill="x", pady=(0, 12))
-        b1.columnconfigure(1, weight=1)
-
-        tk.Label(b1, text=self._t("ai_lbl_model"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
-            row=0, column=0, sticky="w", pady=6
-        )
-        self._wiz_model_var = tk.StringVar(value=parse_model_id(pcfg.get("model", "")))
-        self._wiz_model_combo = ttk.Combobox(b1, textvariable=self._wiz_model_var)
-        self._wiz_model_combo.grid(row=0, column=1, sticky="ew", pady=6, padx=(12, 0))
-        self._wiz_model_combo.bind("<<ComboboxSelected>>", self._on_wiz_model_selected)
-
-        tier_row = tk.Frame(b1, bg=BG_CARD)
-        tier_row.grid(row=1, column=1, sticky="w", padx=(12, 0), pady=(3, 4))
-        tk.Label(tier_row, text=self._t("ai_filter"), font=(UI_FONT, 8), bg=BG_CARD, fg=INK_MUTED).pack(
-            side="left", padx=(0, 8)
-        )
-        self._wiz_tier_var = tk.StringVar(value=self._model_tier)
-        for val, lbl in (
-            ("all", self._t("filter_all")),
-            ("free", self._t("filter_free")),
-            ("paid", self._t("filter_paid")),
-        ):
-            ttk.Radiobutton(
-                tier_row,
-                text=lbl,
-                variable=self._wiz_tier_var,
-                value=val,
-                command=self._apply_wiz_model_filter,
-                style="Card.TRadiobutton",
-            ).pack(side="left", padx=(0, 12))
-
-        self._wiz_model_hint_var = tk.StringVar(value=MODEL_HINTS.get(self._provider, ""))
-        tk.Label(
-            b1,
-            textvariable=self._wiz_model_hint_var,
-            font=(UI_FONT, 8),
-            bg=BG_CARD,
-            fg=INK_MUTED,
-            wraplength=self._s(480),
-            justify="left",
-            anchor="w",
-        ).grid(row=2, column=1, sticky="w", padx=(12, 0), pady=(2, 0))
-
-        # Tip card
-        c2, b2 = _make_card(f, pad=(15, 10))
-        c2.pack(fill="x")
-        tk.Label(
-            b2,
-            text=self._t("wiz_s3_tip"),
-            font=(UI_FONT, 8),
-            bg=BG_CARD,
-            fg=INK_BODY,
-            anchor="w",
-            justify="left",
-            wraplength=self._s(600),
-        ).pack(fill="x")
-
-        self._refresh_step_model_widgets()
-        if self._models_fetched_sig != self._current_provider_sig() and not self._models_loading:
-            self._load_wiz_models_async(force=False)
 
     def _on_wiz_model_selected(self, _event: Any = None) -> None:
         clean_id = parse_model_id(self._wiz_model_var.get())
@@ -3567,9 +3816,10 @@ class SetupWizardWindow:
                 if first_id:
                     self._wiz_model_var.set(first_id)
         else:
-            self._wiz_model_hint_var.set(MODEL_HINTS.get(self._provider, ""))
+            self._wiz_model_hint_var.set(self._t("wiz_p3_model_default_tip"))
 
     def _load_wiz_models_async(self, force: bool = False) -> None:
+        self._snapshot_step_key_model()
         sig = self._current_provider_sig()
         if not force and sig == self._models_fetched_sig and self._loaded_models:
             return
@@ -3632,43 +3882,33 @@ class SetupWizardWindow:
         c1.pack(fill="x", pady=(0, 12))
         self._stores_list_frame = stores_body
 
-        # Card 2: Format & destination
+        # Card 2: Format & destination (simplified: folder stays clean "AI Digest")
         c2, b2 = _make_card(f, title=self._t("ol_card_fmt"), pad=(15, 12))
         c2.pack(fill="x")
         b2.columnconfigure(1, weight=1)
 
-        tk.Label(b2, text=self._t("ol_lbl_fmt"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
-            row=0, column=0, sticky="w", pady=5
-        )
         self._wiz_scope_var = tk.StringVar(value=self._digest_scope)
-        scope_row = tk.Frame(b2, bg=BG_CARD)
-        scope_row.grid(row=0, column=1, sticky="w", pady=5, padx=(12, 0))
         ttk.Radiobutton(
-            scope_row,
+            b2,
             text=self._t("ol_scope_combined"),
             variable=self._wiz_scope_var,
             value="combined",
             style="Card.TRadiobutton",
-        ).pack(side="left", padx=(0, 14))
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 3))
         ttk.Radiobutton(
-            scope_row,
+            b2,
             text=self._t("ol_scope_per"),
             variable=self._wiz_scope_var,
             value="per_mailbox",
             style="Card.TRadiobutton",
-        ).pack(side="left")
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 8))
 
-        tk.Label(b2, text=self._t("ol_lbl_dest"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
-            row=1, column=0, sticky="w", pady=6
+        tk.Label(b2, text=self._t("wiz_s4_dest_hint"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+            row=2, column=0, sticky="w", pady=4
         )
-        dest_row = tk.Frame(b2, bg=BG_CARD)
-        dest_row.grid(row=1, column=1, sticky="ew", pady=6, padx=(12, 0))
-        dest_row.columnconfigure(0, weight=1)
         self._wiz_target_var = tk.StringVar(value=self._target_store)
-        self._wiz_target_combo = ttk.Combobox(dest_row, textvariable=self._wiz_target_var)
-        self._wiz_target_combo.grid(row=0, column=0, sticky="ew", padx=(0, 8))
-        self._wiz_folder_var = tk.StringVar(value=self._digest_folder)
-        ttk.Entry(dest_row, textvariable=self._wiz_folder_var, width=16).grid(row=0, column=1)
+        self._wiz_target_combo = ttk.Combobox(b2, textvariable=self._wiz_target_var)
+        self._wiz_target_combo.grid(row=2, column=1, sticky="ew", pady=4, padx=(10, 0))
 
         self._populate_wiz_stores_ui()
 
@@ -3683,6 +3923,7 @@ class SetupWizardWindow:
                 stores = list_stores()
                 err = ""
             except Exception as exc:
+                logger.debug("Wizard list_stores() failed: %s", exc)
                 stores = []
                 err = str(exc)
 
@@ -3722,43 +3963,21 @@ class SetupWizardWindow:
             )
             return
 
-        if self._stores_err:
+        if self._stores_err or not self._cached_stores:
+            info_box = tk.Frame(frame, bg="#BAE6FD", padx=1, pady=1)
+            info_box.pack(fill="x")
             tk.Label(
-                frame,
-                text=self._t("ol_read_err", err=self._stores_err),
+                info_box,
+                text=self._t("wiz_s4_closed_friendly"),
                 font=(UI_FONT, 8),
-                bg=BG_CARD,
-                fg=SEM_ERR,
-                wraplength=self._s(580),
+                bg="#F0F9FF",
+                fg="#0C4A6E",
+                wraplength=self._s(570),
                 justify="left",
                 anchor="w",
-            ).pack(anchor="w")
-            tk.Label(
-                frame,
-                text=self._t("wiz_s4_not_open_hint"),
-                font=(UI_FONT, 8),
-                bg=BG_CARD,
-                fg=INK_MUTED,
-                wraplength=self._s(580),
-                justify="left",
-                anchor="w",
-            ).pack(anchor="w", pady=(4, 0))
-            return
-
-        if not self._cached_stores:
-            tk.Label(frame, text=self._t("ol_no_stores"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_MUTED).pack(
-                anchor="w"
-            )
-            tk.Label(
-                frame,
-                text=self._t("wiz_s4_not_open_hint"),
-                font=(UI_FONT, 8),
-                bg=BG_CARD,
-                fg=INK_MUTED,
-                wraplength=self._s(580),
-                justify="left",
-                anchor="w",
-            ).pack(anchor="w", pady=(4, 0))
+                padx=10,
+                pady=8,
+            ).pack(fill="x")
             return
 
         selected_set = set(self._selected_stores) if self._selected_stores is not None else None
@@ -3785,7 +4004,7 @@ class SetupWizardWindow:
                 self._wiz_target_var.set(self._target_store)
 
     # -----------------------------------------------------------------------
-    # Step 5: Outlook Links Fix, Schedule & Autostart
+    # Step 5: Clickable Links & Schedule (Simplified)
     # -----------------------------------------------------------------------
 
     def _build_step_schedule(self, f: tk.Frame) -> None:
@@ -3826,7 +4045,7 @@ class SetupWizardWindow:
         ).pack(anchor="w")
         tk.Label(
             b1,
-            text=self._t("wiz_s5_trust_desc"),
+            text=self._t("wiz_s5_trust_simple"),
             font=(UI_FONT, 8),
             bg=BG_CARD,
             fg=INK_MUTED,
@@ -3835,7 +4054,7 @@ class SetupWizardWindow:
             wraplength=self._s(580),
         ).pack(anchor="w", pady=(3, 0), padx=(22, 0))
 
-        # Card 2: Schedule & Autostart
+        # Card 2: Schedule & Autostart (friendly presets, no raw lookback jargon)
         c2, b2 = _make_card(f, title=self._t("wiz_s5_card_sched"), pad=(15, 12))
         c2.pack(fill="x")
         b2.columnconfigure(1, weight=1)
@@ -3848,23 +4067,17 @@ class SetupWizardWindow:
             style="Card.TCheckbutton",
         ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
 
-        tk.Label(b2, text=self._t("sc_lbl_times"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
+        tk.Label(b2, text=self._t("wiz_s5_sched_lbl"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
             row=1, column=0, sticky="w", pady=5
         )
         self._wiz_times_var = tk.StringVar(value=self._times_str)
-        ttk.Entry(b2, textvariable=self._wiz_times_var).grid(
-            row=1, column=1, sticky="ew", pady=5, padx=(12, 0)
-        )
+        ttk.Combobox(
+            b2,
+            textvariable=self._wiz_times_var,
+            values=["09:00, 17:00", "09:00, 13:00, 17:00", "09:00", ""],
+        ).grid(row=1, column=1, sticky="ew", pady=5, padx=(12, 0))
 
-        tk.Label(b2, text=self._t("ol_lbl_hours"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
-            row=2, column=0, sticky="w", pady=5
-        )
-        self._wiz_lookback_var = tk.StringVar(value=self._lookback_str)
-        ttk.Entry(b2, textvariable=self._wiz_lookback_var, width=10).grid(
-            row=2, column=1, sticky="w", pady=5, padx=(12, 0)
-        )
-
-        tk.Frame(b2, bg="#EDF2F7", height=1).grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 8))
+        tk.Frame(b2, bg="#EDF2F7", height=1).grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 8))
 
         self._wiz_autostart_var = tk.BooleanVar(value=self._autostart)
         ttk.Checkbutton(
@@ -3872,7 +4085,17 @@ class SetupWizardWindow:
             text=self._t("chk_autostart"),
             variable=self._wiz_autostart_var,
             style="Card.TCheckbutton",
-        ).grid(row=4, column=0, columnspan=2, sticky="w")
+        ).grid(row=3, column=0, columnspan=2, sticky="w")
+        tk.Label(
+            b2,
+            text=self._t("wiz_s5_autostart_simple"),
+            font=(UI_FONT, 8),
+            bg=BG_CARD,
+            fg=INK_MUTED,
+            anchor="w",
+            justify="left",
+            wraplength=self._s(560),
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(2, 0), padx=(22, 0))
 
     # -----------------------------------------------------------------------
     # Step 6: Summary & First Check
@@ -3912,7 +4135,7 @@ class SetupWizardWindow:
             if self._selected_stores
             else self._t("tile_all_stores")
         )
-        ol_summary = f"{stores_part} · {self._lookback_str or '24'}h → «{self._digest_folder or 'AI Digest'}»"
+        ol_summary = f"{stores_part} → «{self._digest_folder or 'AI Digest'}»"
 
         times_txt = self._times_str.strip() or self._t("tile_disabled")
         sched_prefix = self._t("tile_on_start") if self._on_start else self._t("tile_manual_only")
@@ -3923,8 +4146,11 @@ class SetupWizardWindow:
         else:
             trust_summary = self._t("wiz_val_off")
 
+        lang_raw = LANG_CODE_TO_LABEL.get(self._lang, self._lang)
+        lang_display = lang_raw.split("—", 1)[-1].strip() if "—" in lang_raw else lang_raw
+
         rows = [
-            (self._t("wiz_sum_lang"), LANG_CODE_TO_LABEL.get(self._lang, self._lang)),
+            (self._t("wiz_sum_lang"), lang_display),
             (self._t("wiz_sum_ai"), ai_summary),
             (self._t("wiz_sum_outlook"), ol_summary),
             (self._t("wiz_sum_schedule"), sched_summary),
@@ -3951,7 +4177,7 @@ class SetupWizardWindow:
                 wraplength=self._s(450),
             ).grid(row=r_idx, column=1, sticky="w", pady=3)
 
-        # Card 2: Options OR First Check Progress / Result
+        # Card 2: Single clear next action OR First Check Progress / Result
         if self._check_running or self._check_completed:
             c2, b2 = _make_card(f, title=self._t("home_check_card"), pad=(15, 12))
             c2.pack(fill="x")
@@ -4001,56 +4227,63 @@ class SetupWizardWindow:
         else:
             c2, b2 = _make_card(f, title=self._t("wiz_s6_card_next"), pad=(15, 11))
             c2.pack(fill="x")
-            if not has_ai:
+            if has_ai:
+                self._open_settings_after = False
+                self._wiz_first_check_var = tk.BooleanVar(value=self._run_first_check)
+                ttk.Checkbutton(
+                    b2,
+                    text=self._t("wiz_chk_first_check"),
+                    variable=self._wiz_first_check_var,
+                    style="Card.TCheckbutton",
+                ).pack(anchor="w")
+            else:
                 self._run_first_check = False
                 self._open_settings_after = True
-            self._wiz_first_check_var = tk.BooleanVar(value=self._run_first_check and has_ai)
-            chk_fc = ttk.Checkbutton(
+                self._wiz_open_settings_var = tk.BooleanVar(value=True)
+                ttk.Checkbutton(
+                    b2,
+                    text=self._t("wiz_chk_open_settings"),
+                    variable=self._wiz_open_settings_var,
+                    style="Card.TCheckbutton",
+                ).pack(anchor="w")
+            tk.Label(
                 b2,
-                text=self._t("wiz_chk_first_check"),
-                variable=self._wiz_first_check_var,
-                style="Card.TCheckbutton",
-            )
-            if not has_ai:
-                chk_fc.configure(state="disabled")
-            chk_fc.pack(anchor="w")
-
-            self._wiz_open_settings_var = tk.BooleanVar(value=self._open_settings_after)
-            ttk.Checkbutton(
-                b2,
-                text=self._t("wiz_chk_open_settings"),
-                variable=self._wiz_open_settings_var,
-                style="Card.TCheckbutton",
-            ).pack(anchor="w", pady=(4, 0))
+                text=self._t("wiz_s6_tray_note"),
+                font=(UI_FONT, 8),
+                bg=BG_CARD,
+                fg=INK_MUTED,
+                anchor="w",
+                justify="left",
+                wraplength=self._s(580),
+            ).pack(anchor="w", pady=(5, 0), padx=(22, 0))
 
     # -----------------------------------------------------------------------
     # State Snapshotting & Navigation
     # -----------------------------------------------------------------------
 
-    def _snapshot_step_provider(self) -> None:
-        if not hasattr(self, "_wiz_key_var"):
-            return
+    def _snapshot_step_key_model(self) -> None:
         pcfg = self.cfg.setdefault("providers", {}).setdefault(self._provider, {})
-        pcfg["api_key"] = self._wiz_key_var.get().strip()
-        if self._provider == "openai_compatible":
+        if hasattr(self, "_wiz_key_var"):
+            pcfg["api_key"] = self._wiz_key_var.get().strip()
+        if self._provider == "openai_compatible" and hasattr(self, "_wiz_url_var"):
             url = self._wiz_url_var.get().strip()
             if url:
                 pcfg["base_url"] = url
+        if hasattr(self, "_wiz_model_var"):
+            cleaned = parse_model_id(self._wiz_model_var.get())
+            if cleaned:
+                pcfg["model"] = cleaned
+        if hasattr(self, "_wiz_tier_var"):
+            self._model_tier = self._wiz_tier_var.get()
 
     def _snapshot_current_step(self) -> None:
         if self._step == 0:
             self.cfg.setdefault("prompt", {})["language"] = self._lang
         elif self._step == 1:
-            self._snapshot_step_provider()
             self.cfg["provider"] = self._provider
         elif self._step == 2:
-            if hasattr(self, "_wiz_model_var"):
-                pcfg = self.cfg.setdefault("providers", {}).setdefault(self._provider, {})
-                cleaned = parse_model_id(self._wiz_model_var.get())
-                if cleaned:
-                    pcfg["model"] = cleaned
-            if hasattr(self, "_wiz_tier_var"):
-                self._model_tier = self._wiz_tier_var.get()
+            self._snapshot_step_key_model()
+            self.cfg["provider"] = self._provider
         elif self._step == 3:
             if self._store_vars:
                 self._selected_stores = [n for n, v in self._store_vars.items() if v.get()]
@@ -4058,8 +4291,6 @@ class SetupWizardWindow:
                 self._digest_scope = self._wiz_scope_var.get()
             if hasattr(self, "_wiz_target_var"):
                 self._target_store = self._wiz_target_var.get().strip()
-            if hasattr(self, "_wiz_folder_var"):
-                self._digest_folder = self._wiz_folder_var.get().strip() or "AI Digest"
         elif self._step == 4:
             if hasattr(self, "_wiz_trust_var"):
                 self._trust_protocol = bool(self._wiz_trust_var.get())
@@ -4067,14 +4298,12 @@ class SetupWizardWindow:
                 self._on_start = bool(self._wiz_on_start_var.get())
             if hasattr(self, "_wiz_times_var"):
                 self._times_str = self._wiz_times_var.get().strip()
-            if hasattr(self, "_wiz_lookback_var"):
-                self._lookback_str = self._wiz_lookback_var.get().strip()
             if hasattr(self, "_wiz_autostart_var"):
                 self._autostart = bool(self._wiz_autostart_var.get())
         elif self._step == 5 and not self._check_running and not self._check_completed:
-            if hasattr(self, "_wiz_first_check_var"):
+            if hasattr(self, "_wiz_first_check_var") and self._has_ai_configured():
                 self._run_first_check = bool(self._wiz_first_check_var.get())
-            if hasattr(self, "_wiz_open_settings_var"):
+            if hasattr(self, "_wiz_open_settings_var") and not self._has_ai_configured():
                 self._open_settings_after = bool(self._wiz_open_settings_var.get())
 
     def _jump_to_step(self, target: int) -> None:
@@ -4106,7 +4335,7 @@ class SetupWizardWindow:
         if self._check_running:
             return
         self._snapshot_current_step()
-        if self._step == 1:
+        if self._step == 2:
             pcfg = self.cfg.get("providers", {}).get(self._provider, {})
             if self._provider != "openai_compatible" and not str(pcfg.get("api_key") or "").strip():
                 self._test_msg = self._t("wiz_s2_key_missing")
@@ -4237,9 +4466,7 @@ class SetupWizardWindow:
                 )
                 if not opened:
                     self._safe_ui(
-                        lambda: messagebox.showinfo(
-                            APP_NAME, "Папку AI Digest ще не створено. Спочатку запустіть перевірку пошти."
-                        )
+                        lambda: messagebox.showinfo(APP_NAME, self._t("wiz_no_digest_yet"))
                     )
             except Exception as exc:
                 self._safe_ui(lambda e=str(exc): messagebox.showerror(APP_NAME, e))
