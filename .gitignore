@@ -10,7 +10,8 @@ build/
 dist/
 *.spec
 
-# Local secrets, state, logs & exports
+# Local secrets, state, logs & agent workspace
+.agents/
 config.json
 state.json
 SESSION_LOG.md

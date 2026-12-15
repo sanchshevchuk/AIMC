@@ -26,20 +26,22 @@ A lightweight local AI assistant for **Classic Outlook on Windows** that automat
   - **OpenAI (ChatGPT API)**;
   - **Anthropic Claude API**;
   - **OpenAI-compatible / Local Ollama** (for 100% offline, private analysis).
-- **Windows 11 Fluent Desktop UI & System Tray Monitor:**
-  - DPI-aware interface with left navigation rail, 3-tile config overview, and live run history table;
-  - Automatic checks on Outlook launch (with sync delay) and on a daily schedule;
-  - Native Win32 `OUTLOOK.EXE` process watcher isolated per RDP session;
-  - Windows toast notifications for Outlook start, manual checks, and results;
-  - **5 Live Tray Icon Indicators:**
+- **Windows 11 Fluent Desktop UI, Setup Wizard & Animated System Tray:**
+  - Guided 6-step **First-Run Setup Wizard** (10 languages, AI provider cards, 1-click key/model test, Outlook mailboxes, schedule & 1-click links fix);
+  - Instant in-process Control Center (`~0.3s` from tray) with left navigation rail, clickable summary tiles, collapsible advanced filters, live run history, emerald sidebar update button, and built-in **Feedback / Bug Report** dialog (pre-filled Outlook draft + sanitized diagnostics);
+  - Automatic checks on Outlook launch and on a daily schedule (with optional silent minimized Outlook launch, 60-min post-sleep catch-up, and 2-min Windows boot grace);
+  - Quiet background tray notifications (triggers are shown directly in each digest subject: `On Startup` / `Schedule HH:MM` / `Manual`);
+  - **7 Animated Tray Icon Indicators:**
 
 | State | Meaning |
 | :--- | :--- |
-| Calm icon | All digests read or Outlook is closed |
-| Green dot | New unread digest available in `AI Digest` |
-| Red `!` | Unread digest contains urgent items |
-| Amber `...` | Mail check and AI analysis in progress |
-| Red `×` | Error occurred during check (see logs) |
+| Dimmed icon + grey dot | Classic Outlook is closed (standby) |
+| Crisp full-color icon | Outlook active, all digests read |
+| Rotating blue arc | Scheduled check waiting for Outlook sync |
+| Rotating amber spinner | Mail check and AI analysis in progress |
+| Breathing green dot | New unread digest available in `AI Digest` |
+| Pulsing red `!` | Unread digest contains urgent items |
+| Pulsing red `×` | Error occurred during check (see logs) |
 
 - **Built-in Self-Updater (GitHub Releases):**
   - Automatically checks [GitHub Releases](https://github.com/sanchshevchuk/AIMC/releases) once every 24 hours (or on demand from the tray / sidebar).
@@ -72,26 +74,26 @@ Requirements: **Windows 10/11 or Windows Server**, **Python 3.10+**, **Classic O
 ```powershell
 git clone https://github.com/sanchshevchuk/AIMC.git
 cd AIMC
-install.bat
+python -m venv .venv
+.\.venv\Scripts\pip install -r requirements.txt
+.\.venv\Scripts\python main.py --wizard
 ```
 
 To build a standalone `.exe` locally:
 
 ```powershell
-build_exe.bat
+.\build_exe.bat
 ```
 
 ---
 
 ## Daily Usage
 
-- **`start_tray.bat`** (or Start Menu shortcut **AI Mail Checker**) — starts the background tray monitor. Clicking the tray icon opens the Control Center window.
-- **`open_settings.bat`** — opens the Settings & Control Center window directly.
-- **`check_now.bat`** — runs a one-off full mail check from the terminal.
-- **`uninstall.bat`** (or Windows **Apps & Features**) — cleanly removes the app for the current user (**your Outlook emails and `AI Digest` folder are never deleted**).
+- **System Tray Icon** (or Start Menu shortcut **AI Mail Checker**) — starts automatically with Windows. Click the tray icon to open the Control Center instantly, or right-click to check mail, open `AI Digest`, send feedback, or view logs.
+- **Uninstall** — remove cleanly anytime via Windows **Apps & Features** or `AIMailChecker.exe --uninstall` (**your Outlook emails and `AI Digest` folder are never deleted**).
 
 > **Note on Outlook security prompts for `aimail://`:**  
-> AIMC automatically registers `aimail:` in `HKCU\Software\Policies\Microsoft\Office\...\Trusted Protocols` during installation. If Outlook still prompts on click, use the **Trusted Protocols** button in the **Outlook & Mailboxes** tab (or import `trust_aimail_protocol.reg`) and restart Outlook once.
+> Enable **1-click email opening** in the Setup Wizard or in the **Outlook** tab (`HKCU\Software\Policies\Microsoft\Office\...\Trusted Protocols`) and restart Classic Outlook once.
 
 ---
 
@@ -100,6 +102,8 @@ build_exe.bat
 ```powershell
 main.py                                        # Run in Windows system tray
 main.py --settings                             # Open Settings & Control Center UI
+main.py --wizard                               # Open 6-step First-Run Setup Wizard
+main.py --feedback                             # Open Feedback / Bug Report dialog
 main.py --check-now                            # Check new (unseen) emails
 main.py --check-now --all                      # Check all emails within lookback window
 main.py --check-now --all --offline-preview    # Generate preview digest without AI API
@@ -134,24 +138,21 @@ AIMC/
 ├── run_tray.pyw                 # Windowless tray launcher (pythonw)
 ├── src/
 │   ├── __init__.py              # App metadata, version & GitHub repo config
-│   ├── core.py                  # Config/state management, registry, per-user installer
+│   ├── core.py                  # Config/state, DPAPI, diagnostics, registry & installer
 │   ├── outlook.py               # Classic Outlook COM/MAPI client & HTML digest builder
 │   ├── ai.py                    # Multi-provider AI client & chunked check orchestrator
 │   ├── i18n.py                  # 10-language digest localization & pluralization
 │   ├── ui_i18n.py               # 10-language desktop UI localization
 │   ├── updater.py               # Fail-closed GitHub Releases self-updater with rollback
-│   └── ui.py                    # Windows 11 Fluent GUI, installer wizard & tray monitor
-├── tests/                       # Automated unit test suite (pytest / unittest)
-├── assets/                      # App icons, uninstaller icon, and 5 tray state icons
+│   └── ui.py                    # Windows 11 Fluent GUI, setup wizard, feedback & animated tray
+├── tests/                       # Automated unit test suite (41 tests, pytest / unittest)
+├── assets/                      # App icons, uninstaller icon, and base tray icon
 ├── .github/workflows/
 │   ├── ci.yml                   # Automated ruff lint & pytest CI workflow
 │   └── release.yml              # Automated Windows .exe build & GitHub Release workflow
 ├── config.example.json          # Sample configuration template
 ├── requirements.txt             # Pinned Python dependencies
-├── trust_aimail_protocol.reg    # Office Trusted Protocols registry file (Office 2010–365)
-├── install.bat / uninstall.bat  # Per-user install & uninstall scripts
 ├── build_exe.bat                # Local PyInstaller .exe build script
-├── start_tray.bat / open_settings.bat / check_now.bat
 ├── CHANGELOG.md                 # Release changelog (Keep a Changelog)
 └── LICENSE                      # MIT License
 ```
