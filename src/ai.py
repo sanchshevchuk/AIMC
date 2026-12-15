@@ -979,6 +979,7 @@ def _process_batch(
     offline_preview: bool,
     model_override: str = "",
     effective_lookback: Optional[int] = None,
+    trigger_label: str = "",
 ) -> Dict[str, Any]:
     ol_cfg = cfg.get("outlook", {})
     lookback_hours = int(effective_lookback) if effective_lookback is not None else int(ol_cfg.get("lookback_hours", 24))
@@ -1002,7 +1003,13 @@ def _process_batch(
     lang_code = normalize_lang_code(cfg.get("prompt", {}).get("language", "uk"))
     provider_label = "Offline Preview (no AI)" if offline_preview else f"{provider_name} / {used_model}"
     subject, html_body = build_digest_email(
-        analysis, batch_stats, provider_label, lookback_hours, mailbox_label, lang=lang_code
+        analysis,
+        batch_stats,
+        provider_label,
+        lookback_hours,
+        mailbox_label,
+        lang=lang_code,
+        trigger_label=trigger_label,
     )
     dest = save_digest_to_outlook(
         subject=subject,
@@ -1119,6 +1126,7 @@ def run_check(
                     offline_preview,
                     model_override=active_model,
                     effective_lookback=effective_lh,
+                    trigger_label=trigger_label,
                 )
                 if res_batch.get("used_model"):
                     active_model = res_batch["used_model"]
@@ -1167,7 +1175,13 @@ def run_check(
                 lang_code = normalize_lang_code(cfg.get("prompt", {}).get("language", "uk"))
                 provider_label = "Offline Preview (no AI)" if offline_preview else f"{provider_name} / {active_model}"
                 subject, html_body = build_digest_email(
-                    merged, stats, provider_label, lookback_hours, "", lang=lang_code
+                    merged,
+                    stats,
+                    provider_label,
+                    lookback_hours,
+                    "",
+                    lang=lang_code,
+                    trigger_label=trigger_label,
                 )
                 dest = save_digest_to_outlook(
                     subject=subject,
@@ -1211,6 +1225,7 @@ def run_check(
                     "",
                     offline_preview,
                     effective_lookback=effective_lh,
+                    trigger_label=trigger_label,
                 )
             )
 

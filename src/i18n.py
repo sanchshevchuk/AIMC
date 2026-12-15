@@ -69,6 +69,9 @@ DIGEST_LOCALES: Dict[str, Dict[str, str]] = {
         "forwarded_same_day": "Переслано того ж дня",
         "forwarded_in_days": "Переслано через {days}",
         "forwarded_short": "Переслано",
+        "trig_startup": "Старт Outlook",
+        "trig_schedule": "Розклад",
+        "trig_manual": "Вручну",
     },
     "en": {
         "subj_urgent": "Urgent",
@@ -106,6 +109,9 @@ DIGEST_LOCALES: Dict[str, Dict[str, str]] = {
         "forwarded_same_day": "Forwarded same day",
         "forwarded_in_days": "Forwarded in {days}",
         "forwarded_short": "Forwarded",
+        "trig_startup": "On Startup",
+        "trig_schedule": "Schedule",
+        "trig_manual": "Manual",
     },
     "pl": {
         "subj_urgent": "Pilne",
@@ -143,6 +149,9 @@ DIGEST_LOCALES: Dict[str, Dict[str, str]] = {
         "forwarded_same_day": "Przekazano tego samego dnia",
         "forwarded_in_days": "Przekazano po {days}",
         "forwarded_short": "Przekazano",
+        "trig_startup": "Start Outlooka",
+        "trig_schedule": "Harmonogram",
+        "trig_manual": "Ręcznie",
     },
     "de": {
         "subj_urgent": "Dringend",
@@ -180,6 +189,9 @@ DIGEST_LOCALES: Dict[str, Dict[str, str]] = {
         "forwarded_same_day": "Am selben Tag weitergeleitet",
         "forwarded_in_days": "Nach {days} weitergeleitet",
         "forwarded_short": "Weitergeleitet",
+        "trig_startup": "Outlook-Start",
+        "trig_schedule": "Zeitplan",
+        "trig_manual": "Manuell",
     },
     "es": {
         "subj_urgent": "Urgentes",
@@ -217,6 +229,9 @@ DIGEST_LOCALES: Dict[str, Dict[str, str]] = {
         "forwarded_same_day": "Reenviado el mismo día",
         "forwarded_in_days": "Reenviado en {days}",
         "forwarded_short": "Reenviado",
+        "trig_startup": "Al iniciar",
+        "trig_schedule": "Horario",
+        "trig_manual": "Manual",
     },
     "fr": {
         "subj_urgent": "Urgents",
@@ -254,6 +269,9 @@ DIGEST_LOCALES: Dict[str, Dict[str, str]] = {
         "forwarded_same_day": "Transféré le jour même",
         "forwarded_in_days": "Transféré après {days}",
         "forwarded_short": "Transféré",
+        "trig_startup": "Au démarrage",
+        "trig_schedule": "Planning",
+        "trig_manual": "Manuel",
     },
     "it": {
         "subj_urgent": "Urgenti",
@@ -291,6 +309,9 @@ DIGEST_LOCALES: Dict[str, Dict[str, str]] = {
         "forwarded_same_day": "Inoltrato lo stesso giorno",
         "forwarded_in_days": "Inoltrato dopo {days}",
         "forwarded_short": "Inoltrato",
+        "trig_startup": "All'avvio",
+        "trig_schedule": "Pianificato",
+        "trig_manual": "Manuale",
     },
     "pt": {
         "subj_urgent": "Urgentes",
@@ -328,6 +349,9 @@ DIGEST_LOCALES: Dict[str, Dict[str, str]] = {
         "forwarded_same_day": "Encaminhado no mesmo dia",
         "forwarded_in_days": "Encaminhado em {days}",
         "forwarded_short": "Encaminhado",
+        "trig_startup": "Ao iniciar",
+        "trig_schedule": "Agenda",
+        "trig_manual": "Manual",
     },
     "tr": {
         "subj_urgent": "Acil",
@@ -365,6 +389,9 @@ DIGEST_LOCALES: Dict[str, Dict[str, str]] = {
         "forwarded_same_day": "Aynı gün iletildi",
         "forwarded_in_days": "{days} sonra iletildi",
         "forwarded_short": "İletildi",
+        "trig_startup": "Başlangıçta",
+        "trig_schedule": "Program",
+        "trig_manual": "Manuel",
     },
     "ru": {
         "subj_urgent": "Срочных",
@@ -402,6 +429,9 @@ DIGEST_LOCALES: Dict[str, Dict[str, str]] = {
         "forwarded_same_day": "Переслано в тот же день",
         "forwarded_in_days": "Переслано через {days}",
         "forwarded_short": "Переслано",
+        "trig_startup": "Старт Outlook",
+        "trig_schedule": "Расписание",
+        "trig_manual": "Вручную",
     },
 }
 
@@ -416,6 +446,21 @@ def normalize_lang_code(raw: str) -> str:
 
 def get_digest_locale(lang: str) -> Dict[str, str]:
     return DIGEST_LOCALES.get(normalize_lang_code(lang), DIGEST_LOCALES["en"])
+
+
+def format_digest_trigger(trigger: str, lang: str = "uk") -> str:
+    """Return a concise localized trigger badge for the digest email subject."""
+    raw = (trigger or "").strip()
+    if not raw:
+        return ""
+    loc = get_digest_locale(lang)
+    low = raw.lower()
+    if "outlook_start" in low or "старт outlook" in low or "on startup" in low or "startup" in low:
+        return loc["trig_startup"]
+    if "schedule" in low or "розклад" in low or "распис" in low:
+        m = re.search(r"(?<!\d)(\d{1,2}:\d{2})(?!\d)", raw)
+        return f"{loc['trig_schedule']} {m.group(1)}" if m else loc["trig_schedule"]
+    return loc["trig_manual"]
 
 
 def format_days(lang: str, n: int) -> str:

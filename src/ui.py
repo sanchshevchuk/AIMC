@@ -4693,7 +4693,7 @@ class TrayMonitor:
                 self._refresh_unread_indicator()
                 if res.get("delivered"):
                     self._notify(APP_NAME, msg)
-                elif not res.get("busy"):
+                elif not res.get("busy") and (reason.startswith("manual") or not res.get("ok", True)):
                     self._notify(APP_NAME, f"{trig_label}: {msg}")
             except Exception as exc:
                 logger.exception("Check failed (%s): %s", reason, exc)
@@ -4825,7 +4825,6 @@ class TrayMonitor:
         logger.info("Scheduled check %s: Outlook is closed; silently launching Outlook minimized", due_slot)
         if launch_outlook_minimized():
             self._set_state("idle", f"{APP_NAME} — {self._t('tray_sched_launching', slot=due_slot)}")
-            self._notify(APP_NAME, self._t("tray_sched_launching", slot=due_slot))
             return due_slot
 
         logger.warning("Scheduled check %s: failed to launch Outlook automatically", due_slot)
@@ -4872,7 +4871,6 @@ class TrayMonitor:
                             pending_reason = "outlook_start"
                             logger.info("Outlook already running at tray startup; scheduling check in %ds", delay)
                             self._set_state("idle", f"{APP_NAME} — перевірка через {delay} сек...")
-                            self._notify(APP_NAME, f"Outlook активний — автоперевірка пошти через {delay} сек.")
 
                 # Complete silent-launch handoff once OUTLOOK.EXE appears
                 if pending_launch_slot is not None:
@@ -4907,14 +4905,9 @@ class TrayMonitor:
                             pending_reason = "outlook_start"
                             logger.info("Outlook started; scheduling check in %ds", delay)
                             self._set_state("idle", f"{APP_NAME} — Outlook запущено, перевірка через {delay} сек...")
-                            self._notify(APP_NAME, f"Outlook запущено — автоперевірка пошти через {delay} сек.")
                         else:
                             min_mins = int(sc.get("min_interval_minutes", 30))
                             logger.info("Outlook started; check skipped due to min_interval_minutes=%d", min_mins)
-                            self._notify(
-                                APP_NAME,
-                                f"Outlook запущено (перевірку пропущено: мін. інтервал {min_mins} хв).",
-                            )
                 elif not running_now:
                     pending_start_at = None
                     pending_bypass_interval = False

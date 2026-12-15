@@ -346,7 +346,7 @@ class TestCoreStorageAndSecurity(unittest.TestCase):
             patch.object(ui, "save_state", side_effect=saved_states.append),
             patch.object(ui, "launch_outlook_minimized", return_value=True) as mock_launch,
             patch.object(mon, "trigger_check", side_effect=lambda *a, **k: triggered.append(a)),
-            patch.object(mon, "_notify"),
+            patch.object(mon, "_notify") as mock_notify,
             patch.object(mon, "_set_state"),
         ):
             # During Windows boot grace (< 120s uptime) -> defers cleanly without launching or consuming slot
@@ -356,10 +356,11 @@ class TestCoreStorageAndSecurity(unittest.TestCase):
                 self.assertEqual(len(saved_states), 0)
 
             with patch.object(ui, "boot_grace_remaining_seconds", return_value=0.0):
-                # Closed + enabled -> silently launches Outlook and defers check
+                # Closed + enabled -> silently launches Outlook without noisy toast and defers check
                 res_slot = mon._check_schedule_slots(sc, running_now=False)
                 self.assertEqual(res_slot, "09:00")
                 self.assertEqual(mock_launch.call_count, 1)
+                self.assertEqual(mock_notify.call_count, 0)
                 self.assertEqual(triggered, [])
                 self.assertEqual(saved_states[-1]["last_scheduled_slots"]["09:00"], "2026-12-15")
 

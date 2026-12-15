@@ -17,7 +17,7 @@ import pythoncom
 import win32com.client
 import win32timezone  # noqa: F401 — required by pywin32 COM datetime in PyInstaller builds
 
-from .i18n import URGENT_SUBJ_RE, format_days, get_digest_locale, normalize_lang_code
+from .i18n import URGENT_SUBJ_RE, format_days, format_digest_trigger, get_digest_locale, normalize_lang_code
 
 logger = logging.getLogger(__name__)
 
@@ -1199,6 +1199,7 @@ def build_digest_email(
     lookback_hours: int,
     mailbox_label: str = "",
     lang: str = "uk",
+    trigger_label: str = "",
 ) -> Tuple[str, str]:
     lang = normalize_lang_code(lang)
     loc = get_digest_locale(lang)
@@ -1236,7 +1237,9 @@ def build_digest_email(
         subj_parts.append(f"{loc['subj_invoices']}: {len(invoices)}")
     subj_parts.append(f"{loc['subj_important']}: {len(important)}")
     scope_tag = f" [{single_mailbox}]" if single_mailbox else ""
-    subject = f"{DIGEST_SUBJECT_PREFIX}{scope_tag} {now_str} — " + ", ".join(subj_parts)
+    trig_text = format_digest_trigger(trigger_label, lang)
+    trig_tag = f" ({trig_text})" if trig_text else ""
+    subject = f"{DIGEST_SUBJECT_PREFIX}{scope_tag} {now_str}{trig_tag} — " + ", ".join(subj_parts)
 
     sections: List[str] = []
     if multi_mailbox:

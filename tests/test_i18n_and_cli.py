@@ -2,7 +2,8 @@ import unittest
 from unittest.mock import patch
 
 import main as app_main
-from src.i18n import DIGEST_LOCALES, LANGUAGE_CHOICES, URGENT_SUBJ_RE
+from src.i18n import DIGEST_LOCALES, LANGUAGE_CHOICES, URGENT_SUBJ_RE, format_digest_trigger
+from src.outlook import build_digest_email
 from src.ui_i18n import UI_STRINGS
 
 
@@ -65,6 +66,28 @@ class TestI18nAndCLI(unittest.TestCase):
             rc = app_main.main()
             self.assertEqual(rc, 0)
             mock_wizard.assert_called_once()
+
+    def test_digest_subject_includes_localized_trigger_mode(self) -> None:
+        self.assertEqual(format_digest_trigger("Старт Outlook", "uk"), "Старт Outlook")
+        self.assertEqual(format_digest_trigger("outlook_start", "en"), "On Startup")
+        self.assertEqual(format_digest_trigger("Розклад 09:00", "uk"), "Розклад 09:00")
+        self.assertEqual(format_digest_trigger("schedule_13:00", "en"), "Schedule 13:00")
+        self.assertEqual(format_digest_trigger("Усі за період", "uk"), "Вручну")
+        self.assertEqual(format_digest_trigger("Трей: нові", "en"), "Manual")
+        self.assertEqual(format_digest_trigger("", "uk"), "")
+
+        analysis = {"urgent": [{"subject": "A"}], "invoices": [], "important": [], "fyi": []}
+        stats = {"collected": 1, "store_names": ["work@example.com"]}
+        subj_uk, _ = build_digest_email(analysis, stats, "gemini", 24, lang="uk", trigger_label="Розклад 09:00")
+        self.assertTrue(subj_uk.startswith("[AI Digest]"))
+        self.assertIn("(Розклад 09:00)", subj_uk)
+        self.assertIsNotNone(URGENT_SUBJ_RE.search(subj_uk))
+
+        subj_en, _ = build_digest_email(analysis, stats, "gemini", 24, lang="en", trigger_label="Старт Outlook")
+        self.assertIn("(On Startup)", subj_en)
+
+        subj_man, _ = build_digest_email(analysis, stats, "gemini", 24, lang="uk", trigger_label="Нові листи")
+        self.assertIn("(Вручну)", subj_man)
 
 
 if __name__ == "__main__":

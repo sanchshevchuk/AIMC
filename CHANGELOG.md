@@ -5,6 +5,17 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.8.1] — 2026-12-15
+
+### Improved
+- **Quiet Background Tray Notifications (`src/ui.py`):**
+  - Removed noisy Windows toast popups on Outlook startup, minimum-interval skips (`min_interval_minutes`), silent scheduled Outlook launches, and empty automatic checks (status remains visible in the tray tooltip and logs).
+  - Automatic checks now notify only when a new digest is actually delivered or an error occurs, while manual tray actions continue to provide immediate feedback.
+- **Trigger Mode in Digest Email Subject (`src/outlook.py`, `src/ai.py`, `src/i18n.py`):**
+  - Added localized trigger tags (`On Startup`, `Schedule HH:MM`, `Manual` across all 10 languages) directly in the `AI Digest` email subject so users can see at a glance how each digest was triggered.
+
+---
+
 ## [0.8.0] — 2026-12-15
 
 ### Improved
