@@ -147,10 +147,26 @@ class _PROCESSENTRY32W(ctypes.Structure):
     ]
 
 
+def _get_toolhelp_kernel32():
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.ProcessIdToSessionId.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    k32.ProcessIdToSessionId.restype = wintypes.BOOL
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    k32.Process32FirstW.restype = wintypes.BOOL
+    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    k32.Process32NextW.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    return k32
+
+
 def get_current_session_id() -> Optional[int]:
     try:
         sid = wintypes.DWORD(0)
-        if ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(sid)):
+        k32 = _get_toolhelp_kernel32()
+        if k32.ProcessIdToSessionId(os.getpid(), ctypes.byref(sid)):
             return int(sid.value)
     except Exception:
         pass
@@ -159,10 +175,11 @@ def get_current_session_id() -> Optional[int]:
 
 def is_outlook_running() -> bool:
     """Native Win32 Toolhelp check for OUTLOOK.EXE in the current RDP session (zero subprocess spawns)."""
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = _get_toolhelp_kernel32()
     my_sid = get_current_session_id()
     snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
-    if snap in (-1, 0, ctypes.c_void_p(-1).value):
+    invalid_handle = ctypes.c_void_p(-1).value
+    if not snap or snap in (-1, invalid_handle):
         return False
     try:
         entry = _PROCESSENTRY32W()
@@ -457,6 +474,8 @@ def fetch_recent_emails(
 
     with com_session() as (_, ns):
         global_sent_attachments: Dict[str, Tuple[datetime.datetime, str, str]] = {}
+        checked_stores: List[Tuple[str, Any]] = []
+        indexed_store_ids: Set[str] = set()
         for idx in range(1, ns.Stores.Count + 1):
             store = ns.Stores.Item(idx)
             store_name = str(store.DisplayName)
@@ -468,6 +487,7 @@ def fetch_recent_emails(
             if inbox is None:
                 continue
 
+            checked_stores.append((store_id, store))
             stats["stores_checked"] += 1
             stats["store_names"].append(store_name)
             sent_by_conv: Optional[Dict[str, Tuple[datetime.datetime, str]]] = None
@@ -529,17 +549,19 @@ def fetch_recent_emails(
                     conv_id = str(getattr(item, "ConversationID", "") or "")
                     if sent_by_conv is None:
                         sent_by_conv, store_atts = _build_sent_index(store, cutoff)
+                        indexed_store_ids.add(store_id)
                         for fn_k, fn_v in store_atts.items():
                             if fn_k not in global_sent_attachments or fn_v[0] > global_sent_attachments[fn_k][0]:
                                 global_sent_attachments[fn_k] = fn_v
                     if conv_id and conv_id in sent_by_conv:
                         sent_dt, s_snip = sent_by_conv[conv_id]
                         if sent_dt >= recv_dt:
-                            replied = True
+                            if not forwarded:
+                                replied = True
                             reply_time_str = sent_dt.strftime("%d.%m.%Y %H:%M")
                             reply_snippet = s_snip
 
-                    if replied and not reply_time_str:
+                    if (replied or forwarded) and not reply_time_str:
                         verb_dt = _utc_to_local_dt(_safe_prop(item, PR_LAST_VERB_EXEC_TIME, None))
                         if verb_dt is not None:
                             reply_time_str = verb_dt.strftime("%d.%m.%Y %H:%M")
@@ -621,6 +643,17 @@ def fetch_recent_emails(
 
                 item = items.GetNext()
 
+        # Index Sent Items of any checked store skipped lazily (e.g. had no new unseen Inbox mail)
+        # whenever collected items have attachments that might have been forwarded from that store.
+        if any(not m.replied and not m.forwarded and m.attachments for m in collected):
+            for sid, st in checked_stores:
+                if sid not in indexed_store_ids:
+                    _, store_atts = _build_sent_index(st, cutoff)
+                    indexed_store_ids.add(sid)
+                    for fn_k, fn_v in store_atts.items():
+                        if fn_k not in global_sent_attachments or fn_v[0] > global_sent_attachments[fn_k][0]:
+                            global_sent_attachments[fn_k] = fn_v
+
     # Cross-store attachment check: if an incoming invoice/file was forwarded later from ANY mailbox, mark it Forwarded
     if global_sent_attachments:
         filtered_collected: List[EmailMessage] = []
@@ -692,7 +725,15 @@ def save_digest_to_outlook(
         post.Post()
 
         try:
-            posted_item = ns.GetItemFromID(entry_id)
+            posted_item = None
+            target_sid = str(getattr(target_store, "StoreID", "") or "")
+            if target_sid:
+                try:
+                    posted_item = ns.GetItemFromID(entry_id, target_sid)
+                except Exception:
+                    posted_item = None
+            if posted_item is None:
+                posted_item = ns.GetItemFromID(entry_id)
             posted_item.UnRead = True
             posted_item.Save()
         except Exception:
@@ -816,6 +857,13 @@ def get_unread_digest_status(
             if not has_urgent:
                 try:
                     unread_items = folder.Items.Restrict("[UnRead] = True")
+                    try:
+                        unread_items.Sort("[ReceivedTime]", True)
+                    except Exception:
+                        try:
+                            unread_items.Sort("[CreationTime]", True)
+                        except Exception:
+                            pass
                     it = unread_items.GetFirst()
                     checked = 0
                     while it is not None and checked < 15:
@@ -937,9 +985,14 @@ def _parse_dmy(text: str) -> Optional[datetime.date]:
         return None
 
 
+def _safe_aimail_url(raw: Any) -> str:
+    url = str(raw or "").strip()
+    return url if url.startswith("aimail://open/") else ""
+
+
 def _reply_badge(status: str, received: str = "", lang: str = "uk") -> str:
     low = (status or "").lower()
-    if not low or "без" in low or "no" in low:
+    if not low or "без" in low or bool(re.search(r"\bno\b", low)):
         return ""
     is_fwd = "пересл" in low or "forward" in low
     is_rep = "є відп" in low or "есть отв" in low or "відповід" in low or "repl" in low
@@ -1067,7 +1120,7 @@ def _render_cards(
         received_raw = str(item.get("received") or "")
         received = _esc(received_raw)
         recap = _esc(item.get("summary") or item.get("action") or item.get("reason") or "")
-        open_url = str(item.get("open_url") or "")
+        open_url = _safe_aimail_url(item.get("open_url"))
         badge = _reply_badge(str(item.get("reply_status") or ""), received_raw, lang=lang)
 
         subject_html = (
@@ -1123,7 +1176,12 @@ def _render_cards(
                 f'<tr><td style="padding-top:6px;font-family:{FONT};font-size:12.5px;color:{C_TEXT};line-height:1.45;word-wrap:break-word;overflow-wrap:break-word;">{recap}</td></tr>'
             )
 
-        attachments = item.get("attachments") or []
+        raw_attachments = item.get("attachments")
+        attachments = (
+            [str(a) for a in raw_attachments if a]
+            if isinstance(raw_attachments, (list, tuple))
+            else []
+        )
         if attachments:
             att_chips = "&nbsp;".join(
                 _tag(_esc(a), "#F1F5F9", C_TEXT, bold=False, border="#DCE4EE") for a in attachments[:5]
@@ -1158,7 +1216,7 @@ def _render_fyi_table(items: List[Dict[str, Any]], lang: str = "uk") -> str:
     trs: List[str] = []
     for idx, item in enumerate(items):
         row_bg = "#FFFFFF" if idx % 2 == 0 else "#FAFBFD"
-        open_url = str(item.get("open_url") or "")
+        open_url = _safe_aimail_url(item.get("open_url"))
         subj = _esc(item.get("subject", ""))
         received_raw = str(item.get("received") or "")
         subj_html = (

@@ -28,6 +28,7 @@ from .ai import (
 )
 from .core import (
     DEFAULT_PROMPT,
+    STATE_LOCK,
     STOP_EVENT_NAME,
     apply_trust_aimail_protocol,
     boot_grace_remaining_seconds,
@@ -163,15 +164,49 @@ def _spawn_app_process(extra_args: Optional[List[str]] = None, base_dir: Optiona
     subprocess.Popen(cmd, cwd=str(work_dir), env=clean_env, close_fds=True)
 
 
-def _apply_win32_hwnd_icon(root: tk.Tk, ico_path: Any) -> None:
-    """Explicitly set Win32 WM_SETICON (small & big) on the top-level HWND."""
+_WIN32_ICON_CACHE: Dict[str, Tuple[int, int]] = {}
+
+
+def _open_log_folder() -> None:
     try:
-        user32 = ctypes.windll.user32
-        hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
+        log_dir = get_log_dir()
+        log_dir.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(log_dir))
+    except OSError as exc:
+        logger.warning("Failed to open log directory: %s", exc)
+
+
+def _apply_win32_hwnd_icon(root: tk.Misc, ico_path: Any) -> None:
+    """Explicitly set Win32 WM_SETICON (small & big) on the top-level HWND using cached HICONs."""
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetParent.argtypes = [ctypes.c_void_p]
+        user32.GetParent.restype = ctypes.c_void_p
+        user32.LoadImageW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+        ]
+        user32.LoadImageW.restype = ctypes.c_void_p
+        user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_void_p]
+        user32.SendMessageW.restype = ctypes.c_ssize_t
+
+        wid = root.winfo_id()
+        hwnd = user32.GetParent(wid) or wid
         if not hwnd:
             return
-        h_big = user32.LoadImageW(None, str(ico_path), 1, 48, 48, 0x0010)
-        h_small = user32.LoadImageW(None, str(ico_path), 1, 16, 16, 0x0010)
+        key = str(ico_path)
+        cached = _WIN32_ICON_CACHE.get(key)
+        if cached is None:
+            h_big = int(user32.LoadImageW(None, key, 1, 48, 48, 0x0010) or 0)
+            h_small = int(user32.LoadImageW(None, key, 1, 16, 16, 0x0010) or 0)
+            if h_big or h_small:
+                _WIN32_ICON_CACHE[key] = (h_big, h_small)
+        else:
+            h_big, h_small = cached
         if h_big:
             user32.SendMessageW(hwnd, 0x0080, 1, h_big)
         if h_small:
@@ -181,7 +216,7 @@ def _apply_win32_hwnd_icon(root: tk.Tk, ico_path: Any) -> None:
 
 
 def _install_clipboard_bindings(
-    root: tk.Tk,
+    root: tk.Misc,
     tr_fn: Callable[[str], str],
 ) -> Tuple[tk.Menu, Callable[[], None]]:
     """Enable layout-independent Ctrl+C/V/X/A + localized right-click menu on Entry/Text widgets."""
@@ -226,7 +261,7 @@ def _install_clipboard_bindings(
 
     def _ctx_action(action: str) -> None:
         w = state["widget"]
-        if w is None:
+        if w is None or not w.winfo_exists():
             return
         if action == "paste":
             _paste_into(w)
@@ -238,6 +273,8 @@ def _install_clipboard_bindings(
             _select_all(w)
 
     def _rebuild_menu() -> None:
+        if not ctx_menu.winfo_exists():
+            return
         ctx_menu.delete(0, "end")
         ctx_menu.add_command(label=tr_fn("ctx_cut"), command=lambda: _ctx_action("cut"))
         ctx_menu.add_command(label=tr_fn("ctx_copy"), command=lambda: _ctx_action("copy"))
@@ -246,13 +283,15 @@ def _install_clipboard_bindings(
         ctx_menu.add_command(label=tr_fn("ctx_select_all"), command=lambda: _ctx_action("select_all"))
 
     def _on_ctrl_key(event: Any) -> Optional[str]:
+        if not root.winfo_exists():
+            return None
         widget = event.widget
         if not isinstance(widget, (tk.Entry, ttk.Entry, tk.Text)):
             return None
         if event.state & 0x00020000:
             return None
         # On Latin keyboard layouts (EN/DE/PL/FR/ES/IT/PT/TR), Tk's class-level
-        # <<Paste>> / <<Copy>> / <<Cut>> / <<SelectAll>> already ran before bind_all.
+        # <<Paste>> / <<Copy>> / <<Cut>> / <<SelectAll>> already ran before toplevel bindings.
         # Skipping here prevents double-pasting on Ctrl+V while keeping Cyrillic layouts working.
         keysym = (getattr(event, "keysym", "") or "").lower()
         if keysym in ("v", "c", "x", "a") and not (event.state & 0x0001):
@@ -274,6 +313,8 @@ def _install_clipboard_bindings(
         return None
 
     def _on_context_menu(event: Any) -> None:
+        if not root.winfo_exists() or not ctx_menu.winfo_exists():
+            return
         widget = event.widget
         if not isinstance(widget, (tk.Entry, ttk.Entry, tk.Text)):
             return
@@ -291,8 +332,10 @@ def _install_clipboard_bindings(
             ctx_menu.grab_release()
 
     _rebuild_menu()
-    root.bind_all("<Control-KeyPress>", _on_ctrl_key, add="+")
-    root.bind_all("<Button-3>", _on_context_menu, add="+")
+    # Bind on the toplevel window itself (not bind_all) so destroyed Toplevels never leak
+    # dangling handlers onto TrayMonitor's shared Tk host interpreter.
+    root.bind("<Control-KeyPress>", _on_ctrl_key, add="+")
+    root.bind("<Button-3>", _on_context_menu, add="+")
     return ctx_menu, _rebuild_menu
 
 
@@ -624,14 +667,26 @@ class _ScrollablePage(tk.Frame):
         self._sync_scrollbar()
 
     def _on_mousewheel(self, event: Any) -> None:
-        if self.content.winfo_reqheight() > self.canvas.winfo_height():
-            self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        try:
+            if not self.canvas.winfo_exists() or not self.content.winfo_exists():
+                return
+            if self.content.winfo_reqheight() > self.canvas.winfo_height():
+                self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        except tk.TclError:
+            pass
 
     def _bind_wheel(self, _event: Any = None) -> None:
-        self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
+        try:
+            if self.canvas.winfo_exists():
+                self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
+        except tk.TclError:
+            pass
 
     def _unbind_wheel(self, _event: Any = None) -> None:
-        self.canvas.unbind_all("<MouseWheel>")
+        try:
+            self.canvas.unbind_all("<MouseWheel>")
+        except tk.TclError:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -694,7 +749,10 @@ class SettingsWindow:
 
         self.store_vars: Dict[str, tk.BooleanVar] = {}
         self._cached_stores: List[Dict[str, Any]] = []
+        self._stores_loaded: bool = False
         self._loaded_models: List[Dict[str, str]] = []
+        self._models_req_id: int = 0
+        self._test_req_id: int = 0
         self._current_provider = self.cfg.get("provider", "gemini")
         self._lang = normalize_lang_code(self.cfg.get("prompt", {}).get("language", "uk"))
         self._nav_items: Dict[str, Tuple[tk.Frame, tk.Frame, tk.Label]] = {}
@@ -702,6 +760,8 @@ class SettingsWindow:
         self._active_page: str = ""
         self._available_update: Optional[UpdateInfo] = None
         self._poll_after_id: Optional[str] = None
+        self._trust_after_ids: List[str] = []
+        self._closed: bool = False
 
         self._configure_styles()
         self._build_ui()
@@ -723,11 +783,42 @@ class SettingsWindow:
         return tr(self._lang, key, **kw)
 
     def _safe_ui(self, fn: Callable[[], None]) -> None:
+        if self._closed:
+            return
+
+        def _run() -> None:
+            if self._closed:
+                return
+            try:
+                if not self.root.winfo_exists():
+                    return
+            except Exception:
+                return
+            fn()
+
         try:
-            if self.root.winfo_exists():
-                self.root.after(0, fn)
+            self.root.after(0, _run)
         except Exception:
             pass
+
+    def _cancel_pending_timers(self) -> None:
+        if self._poll_after_id:
+            try:
+                self.root.after_cancel(self._poll_after_id)
+            except Exception:
+                pass
+            self._poll_after_id = None
+        for aid in self._trust_after_ids:
+            try:
+                self.root.after_cancel(aid)
+            except Exception:
+                pass
+        self._trust_after_ids.clear()
+
+    def _unbind_scroll_wheels(self) -> None:
+        for page in self._pages.values():
+            if isinstance(page, _ScrollablePage):
+                page._unbind_wheel()
 
     def _on_language_changed(self, _event: Any = None) -> None:
         new_lang = _resolve_lang_from_ui(self.lang_var.get())
@@ -750,14 +841,11 @@ class SettingsWindow:
         prev_page = self._active_page or "prompt"
         saved_models = list(self._loaded_models)
         saved_stores = list(self._cached_stores)
+        stores_were_loaded = self._stores_loaded
         saved_update = self._available_update
 
-        if self._poll_after_id:
-            try:
-                self.root.after_cancel(self._poll_after_id)
-            except Exception:
-                pass
-            self._poll_after_id = None
+        self._cancel_pending_timers()
+        self._unbind_scroll_wheels()
 
         for child in list(self.root.winfo_children()):
             if child is not getattr(self, "_ctx_menu", None):
@@ -768,7 +856,7 @@ class SettingsWindow:
         self._active_page = ""
         self._build_ui()
         self._rebuild_ctx_menu()
-        if saved_stores:
+        if stores_were_loaded or saved_stores:
             self._populate_stores(saved_stores, None)
         if saved_models:
             self._loaded_models = saved_models
@@ -785,22 +873,7 @@ class SettingsWindow:
 
     def _apply_win32_taskbar_icon(self, ico_path: Any) -> None:
         """Explicitly set Win32 WM_SETICON (small & big) on the top-level HWND."""
-        try:
-            user32 = ctypes.windll.user32
-            hwnd = user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
-            if not hwnd:
-                return
-            IMAGE_ICON = 1
-            LR_LOADFROMFILE = 0x0010
-            WM_SETICON = 0x0080
-            h_big = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, 48, 48, LR_LOADFROMFILE)
-            h_small = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
-            if h_big:
-                user32.SendMessageW(hwnd, WM_SETICON, 1, h_big)
-            if h_small:
-                user32.SendMessageW(hwnd, WM_SETICON, 0, h_small)
-        except Exception:
-            pass
+        _apply_win32_hwnd_icon(self.root, ico_path)
 
     def _detect_dpi_scale(self) -> float:
         try:
@@ -811,13 +884,6 @@ class SettingsWindow:
 
     def _s(self, px: int) -> int:
         return int(round(px * self._dpi_scale))
-
-    def _safe_ui(self, fn: Callable[[], None]) -> None:
-        try:
-            if self.root.winfo_exists():
-                self.root.after(0, fn)
-        except Exception:
-            pass
 
     def _set_initial_geometry(self, width: int, height: int) -> None:
         self.root.update_idletasks()
@@ -1331,7 +1397,7 @@ class SettingsWindow:
         _FlatButton(
             quick_row,
             text=self._t("btn_open_logs"),
-            command=lambda: os.startfile(str(get_log_dir())),
+            command=_open_log_folder,
             variant="subtle",
             padx=10,
             pady=4,
@@ -1789,18 +1855,33 @@ class SettingsWindow:
         except Exception as exc:
             messagebox.showerror(APP_NAME, str(exc))
             return
+        self._models_req_id += 1
+        req_id = self._models_req_id
+        req_provider = cfg.get("provider", "gemini")
         self.model_hint_var.set(self._t("models_loading"))
 
         def worker() -> None:
             try:
                 models = fetch_available_models(cfg)
-                self._safe_ui(lambda: self._on_models_loaded(models, None))
+                self._safe_ui(lambda: self._on_models_loaded(models, None, req_id=req_id, req_provider=req_provider))
             except Exception as exc:
-                self._safe_ui(lambda err=str(exc): self._on_models_loaded([], err))
+                self._safe_ui(
+                    lambda err=str(exc): self._on_models_loaded([], err, req_id=req_id, req_provider=req_provider)
+                )
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_models_loaded(self, models: List[Dict[str, str]], err: Any) -> None:
+    def _on_models_loaded(
+        self,
+        models: List[Dict[str, str]],
+        err: Any,
+        req_id: Optional[int] = None,
+        req_provider: Optional[str] = None,
+    ) -> None:
+        if req_provider is not None and req_provider != self._current_provider:
+            return
+        if req_id is not None and req_id != self._models_req_id:
+            return
         if err:
             self.model_hint_var.set(self._t("models_failed", err=err))
             return
@@ -1850,6 +1931,9 @@ class SettingsWindow:
         new_key = LABEL_TO_KEY.get(self.provider_var.get(), "gemini")
         self._current_provider = new_key
         self.cfg["provider"] = new_key
+        self._models_req_id += 1
+        self._test_req_id += 1
+        self.btn_test_ai.configure(state="normal")
         self._load_provider_fields(new_key)
 
     # -----------------------------------------------------------------------
@@ -2004,25 +2088,41 @@ class SettingsWindow:
         ttk.Entry(b3, textvariable=self.exclude_senders_var).grid(row=2, column=1, sticky="ew", pady=4, padx=(12, 0))
 
     def _refresh_trust_status(self) -> None:
+        if self._closed:
+            return
+        try:
+            if not self.root.winfo_exists() or not self.trust_status_lbl.winfo_exists():
+                return
+        except Exception:
+            return
         if is_aimail_protocol_trusted():
             self.trust_status_lbl.configure(text=self._t("trust_on"), bg=SEM_OK_BG, fg=SEM_OK)
         else:
             self.trust_status_lbl.configure(text=self._t("trust_off"), bg="#F1F5F9", fg=INK_MUTED)
+
+    def _schedule_trust_refresh(self, delay_ms: int) -> None:
+        if self._closed:
+            return
+        try:
+            aid = self.root.after(delay_ms, self._refresh_trust_status)
+            self._trust_after_ids.append(aid)
+        except Exception:
+            pass
 
     def _apply_trust_protocol(self) -> None:
         ok, msg = apply_trust_aimail_protocol()
         self._refresh_trust_status()
         (messagebox.showinfo if ok else messagebox.showerror)(APP_NAME, msg)
         self._refresh_trust_status()
-        self.root.after(2000, self._refresh_trust_status)
-        self.root.after(5000, self._refresh_trust_status)
+        self._schedule_trust_refresh(2000)
+        self._schedule_trust_refresh(5000)
 
     def _remove_trust_protocol(self) -> None:
         ok, msg = remove_trust_aimail_protocol()
         self._refresh_trust_status()
         (messagebox.showinfo if ok else messagebox.showerror)(APP_NAME, msg)
         self._refresh_trust_status()
-        self.root.after(2000, self._refresh_trust_status)
+        self._schedule_trust_refresh(2000)
 
     # -----------------------------------------------------------------------
     # Page 4: Schedule & Autostart
@@ -2227,6 +2327,7 @@ class SettingsWindow:
         threading.Thread(target=worker, daemon=True).start()
 
     def _populate_stores(self, stores: List[Dict[str, Any]], err: Any) -> None:
+        self._stores_loaded = True
         for child in self.stores_frame.winfo_children():
             child.destroy()
         self.store_vars.clear()
@@ -2349,6 +2450,11 @@ class SettingsWindow:
         except Exception as exc:
             messagebox.showerror(APP_NAME, str(exc))
             return
+        self._test_req_id += 1
+        req_id = self._test_req_id
+        self._models_req_id += 1
+        models_req_id = self._models_req_id
+        req_provider = cfg.get("provider", "gemini")
         self.btn_test_ai.configure(state="disabled")
         self.ai_test_lbl.configure(text=self._t("ai_testing"), fg=INK_BODY)
         self.model_hint_var.set(self._t("models_loading"))
@@ -2373,8 +2479,10 @@ class SettingsWindow:
             color = SEM_OK if ok else SEM_ERR
 
             def _done() -> None:
+                if req_id != self._test_req_id or req_provider != self._current_provider:
+                    return
                 self.btn_test_ai.configure(state="normal")
-                self._on_models_loaded(models, models_err)
+                self._on_models_loaded(models, models_err, req_id=models_req_id, req_provider=req_provider)
                 if auto_model and not self.model_var.get().strip():
                     self.model_var.set(auto_model)
                 self.ai_test_lbl.configure(text=msg, fg=color)
@@ -2548,12 +2656,9 @@ class SettingsWindow:
             pass
 
     def close(self) -> None:
-        if self._poll_after_id:
-            try:
-                self.root.after_cancel(self._poll_after_id)
-            except Exception:
-                pass
-            self._poll_after_id = None
+        self._closed = True
+        self._cancel_pending_timers()
+        self._unbind_scroll_wheels()
         try:
             if self.root.winfo_exists():
                 self.root.destroy()
@@ -2602,6 +2707,8 @@ class InstallerWindow:
         self._is_first_setup = self._check_is_first_setup()
         self.installed_ok = False
         self.installed_path: Optional[Any] = None
+        self._installing = False
+        self._closed = False
         self._lang = self._detect_installer_lang()
 
         self.root = tk.Tk()
@@ -2649,21 +2756,40 @@ class InstallerWindow:
         self.root.resizable(False, False)
 
         if ico_path.exists():
-            try:
-                user32 = ctypes.windll.user32
-                hwnd = user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
-                if hwnd:
-                    h_big = user32.LoadImageW(None, str(ico_path), 1, 48, 48, 0x0010)
-                    h_small = user32.LoadImageW(None, str(ico_path), 1, 16, 16, 0x0010)
-                    if h_big:
-                        user32.SendMessageW(hwnd, 0x0080, 1, h_big)
-                    if h_small:
-                        user32.SendMessageW(hwnd, 0x0080, 0, h_small)
-            except Exception:
-                pass
+            _apply_win32_hwnd_icon(self.root, ico_path)
 
+        self.root.protocol("WM_DELETE_WINDOW", self._on_window_close)
         self._configure_styles()
         self._build_ui()
+
+    def _on_window_close(self) -> None:
+        if self._installing:
+            return
+        self._closed = True
+        try:
+            if self.root.winfo_exists():
+                self.root.destroy()
+        except Exception:
+            pass
+
+    def _safe_ui(self, fn: Callable[[], None]) -> None:
+        if self._closed:
+            return
+
+        def _run() -> None:
+            if self._closed:
+                return
+            try:
+                if not self.root.winfo_exists():
+                    return
+            except Exception:
+                return
+            fn()
+
+        try:
+            self.root.after(0, _run)
+        except Exception:
+            pass
 
     def _check_is_first_setup(self) -> bool:
         if not self.already_installed:
@@ -2927,8 +3053,12 @@ class InstallerWindow:
         self.step_var.set(text)
 
     def _start_install(self) -> None:
+        self._installing = True
         self.btn_install.configure(state="disabled", text="...")
         self.btn_cancel.configure(state="disabled")
+        self.step_lbl.configure(fg=INK_BODY, font=(UI_FONT, 9))
+        self.done_hint_lbl.configure(fg=SEM_OK)
+        self.done_hint_var.set("")
         self.opts_card.pack_forget()
         self.prog_card.pack(fill="x", pady=(0, 10))
         self._update_progress(5, self._t("inst_prep"))
@@ -2940,7 +3070,7 @@ class InstallerWindow:
         chosen_lang = self._lang
 
         def on_progress(pct: int, msg: str) -> None:
-            self.root.after(0, lambda p=pct, m=msg: self._update_progress(p, m))
+            self._safe_ui(lambda p=pct, m=msg: self._update_progress(p, m))
 
         def worker() -> None:
             try:
@@ -2951,13 +3081,14 @@ class InstallerWindow:
                     include_trust=include_trust,
                     language=chosen_lang,
                 )
-                self.root.after(0, lambda d=inst_dir: self._on_finished(d, None))
+                self._safe_ui(lambda d=inst_dir: self._on_finished(d, None))
             except Exception as exc:
-                self.root.after(0, lambda err=str(exc): self._on_finished(None, err))
+                self._safe_ui(lambda err=str(exc): self._on_finished(None, err))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_finished(self, inst_dir: Optional[Any], err: Optional[str]) -> None:
+        self._installing = False
         if err:
             self.step_lbl.configure(fg=SEM_ERR)
             self.step_var.set(self._t("st_error"))
@@ -3160,9 +3291,16 @@ class SetupWizardWindow:
         return int(round(px * self._dpi_scale))
 
     def _safe_ui(self, fn: Callable[[], None]) -> None:
+        def _run() -> None:
+            try:
+                if not self.root.winfo_exists():
+                    return
+            except Exception:
+                return
+            fn()
+
         try:
-            if self.root.winfo_exists():
-                self.root.after(0, fn)
+            self.root.after(0, _run)
         except Exception:
             pass
 
@@ -3597,6 +3735,9 @@ class SetupWizardWindow:
             return
         self._provider = new_prov
         self.cfg["provider"] = new_prov
+        self._provider_gen = getattr(self, "_provider_gen", 0) + 1
+        self._testing_ai = False
+        self._models_loading = False
         self._test_msg = ""
         self._test_kind = "info"
         self._loaded_models = []
@@ -3846,6 +3987,7 @@ class SetupWizardWindow:
         self._snapshot_step_key_model()
         cfg = copy.deepcopy(self.cfg)
         sig = self._current_provider_sig()
+        req_gen = getattr(self, "_provider_gen", 0)
         self._testing_ai = True
         self._test_msg = self._t("ai_testing")
         self._test_kind = "info"
@@ -3874,7 +4016,11 @@ class SetupWizardWindow:
             def _done() -> None:
                 if not self.root.winfo_exists():
                     return
+                if req_gen != getattr(self, "_provider_gen", 0):
+                    return
                 self._testing_ai = False
+                if self._step == 2 and hasattr(self, "_wiz_btn_test") and self._wiz_btn_test.winfo_exists():
+                    self._wiz_btn_test.configure(state="normal")
                 if sig == self._current_provider_sig():
                     self._loaded_models = models
                     self._models_err = models_err
@@ -3887,8 +4033,6 @@ class SetupWizardWindow:
                     self._test_msg = msg
                     self._test_kind = "ok" if ok else "err"
                     if self._step == 2:
-                        if hasattr(self, "_wiz_btn_test") and self._wiz_btn_test.winfo_exists():
-                            self._wiz_btn_test.configure(state="normal")
                         if hasattr(self, "_wiz_test_lbl") and self._wiz_test_lbl.winfo_exists():
                             self._wiz_test_lbl.configure(
                                 text=msg,
@@ -3940,6 +4084,7 @@ class SetupWizardWindow:
     def _load_wiz_models_async(self, force: bool = False) -> None:
         self._snapshot_step_key_model()
         sig = self._current_provider_sig()
+        req_gen = getattr(self, "_provider_gen", 0)
         if not force and sig == self._models_fetched_sig and self._loaded_models:
             return
         if sig[0] != "openai_compatible" and not sig[1]:
@@ -3960,13 +4105,15 @@ class SetupWizardWindow:
             def _done() -> None:
                 if not self.root.winfo_exists():
                     return
+                if req_gen != getattr(self, "_provider_gen", 0):
+                    return
                 self._models_loading = False
                 if sig == self._current_provider_sig():
                     self._loaded_models = models
                     self._models_err = err
                     if not err:
                         self._models_fetched_sig = sig
-                    self._refresh_step_model_widgets()
+                self._refresh_step_model_widgets()
 
             self._safe_ui(_done)
 
@@ -4724,8 +4871,8 @@ class FeedbackDialog:
                     indicatorbackground=[("selected", BRAND_NAVY), ("active", "#E0F2FE")],
                     indicatorforeground=[("selected", "#FFFFFF")],
                 )
-            _install_clipboard_bindings(self.win, lambda k: self._t(k))
 
+        _install_clipboard_bindings(self.win, lambda k: self._t(k))
         self._build_ui()
 
         self.win.update_idletasks()
@@ -4761,9 +4908,16 @@ class FeedbackDialog:
         return int(round(px * self._dpi_scale))
 
     def _safe_ui(self, fn: Callable[[], None]) -> None:
+        def _run() -> None:
+            try:
+                if not self.win.winfo_exists():
+                    return
+            except Exception:
+                return
+            fn()
+
         try:
-            if self.win.winfo_exists():
-                self.win.after(0, fn)
+            self.win.after(0, _run)
         except Exception:
             pass
 
@@ -5217,6 +5371,8 @@ class TrayMonitor:
         frame_idx = 0
         while not self._stop_event.is_set():
             self._anim_event.clear()
+            if self._stop_event.is_set():
+                break
             with self._state_lock:
                 state = self._current_state
             frames, interval = _get_tray_animation(state)
@@ -5248,10 +5404,12 @@ class TrayMonitor:
             except Exception as exc:
                 logger.debug("Tray notification failed: %s", exc)
 
-    def _refresh_unread_indicator(self) -> None:
+    def _refresh_unread_indicator(self, from_check: bool = False) -> None:
         if not is_outlook_running():
-            if self._current_state not in ("busy", "pending", "error"):
-                self._set_state("waiting", f"{APP_NAME} — очікує Outlook")
+            with self._state_lock:
+                if self._current_state in ("busy", "pending", "error"):
+                    return
+            self._set_state("waiting", f"{APP_NAME} — очікує Outlook")
             return
         try:
             ol = load_config().get("outlook", {})
@@ -5261,6 +5419,10 @@ class TrayMonitor:
                 digest_scope=ol.get("digest_scope", "combined"),
                 selected_stores=ol.get("selected_stores") or None,
             )
+            if not from_check:
+                with self._state_lock:
+                    if self._check_lock.locked() or self._current_state in ("busy", "pending", "error"):
+                        return
             if unread > 0 and has_urgent:
                 self._set_state("urgent", f"{APP_NAME} — ТЕРМІНОВИЙ дайджест! (непрочитано: {unread})")
             elif unread > 0:
@@ -5323,7 +5485,7 @@ class TrayMonitor:
                 if not res.get("ok", True):
                     self._set_state("error", f"{APP_NAME} — помилка: {msg}")
                 else:
-                    self._refresh_unread_indicator()
+                    self._refresh_unread_indicator(from_check=True)
                 if res.get("delivered"):
                     self._notify(APP_NAME, msg)
                 elif not res.get("busy") and (reason.startswith("manual") or not res.get("ok", True)):
@@ -5352,7 +5514,7 @@ class TrayMonitor:
         subprocess.Popen(cmd, cwd=str(get_app_dir()), env=clean_subprocess_env(), close_fds=True)
 
     def _open_logs(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
-        os.startfile(str(get_log_dir()))
+        _open_log_folder()
 
     def _open_feedback(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
         if self._ui_host_active:
@@ -5397,17 +5559,19 @@ class TrayMonitor:
         def worker() -> None:
             try:
                 info = check_for_updates()
-                st = load_state()
-                st["last_update_check_ts"] = time.time()
-                if info.has_update and st.get("notified_update_version") != info.latest_version:
-                    st["notified_update_version"] = info.latest_version
+                notify_ver = ""
+                with STATE_LOCK:
+                    st = load_state()
+                    st["last_update_check_ts"] = time.time()
+                    if info.has_update and st.get("notified_update_version") != info.latest_version:
+                        st["notified_update_version"] = info.latest_version
+                        notify_ver = info.latest_version
                     save_state(st)
+                if notify_ver:
                     self._notify(
                         APP_NAME,
-                        f"Доступне оновлення v{info.latest_version} — відкрийте програму, щоб оновитись у 1 клік.",
+                        f"Доступне оновлення v{notify_ver} — відкрийте програму, щоб оновитись у 1 клік.",
                     )
-                else:
-                    save_state(st)
             except Exception as exc:
                 logger.debug("Background update check skipped: %s", exc)
 
@@ -5517,30 +5681,41 @@ class TrayMonitor:
             return None
         now = datetime.datetime.now()
         today = now.strftime("%Y-%m-%d")
-        state = load_state()
-        slots = state.get("last_scheduled_slots") or {}
-        last_run_ts = float(state.get("last_run_ts", 0.0) or 0.0)
-        due_slot, consumed = find_due_schedule_slot(
-            times,
-            now,
-            slots,
-            last_run_ts=last_run_ts,
-            catchup_minutes=60,
-        )
-        if not due_slot:
-            return None
+        yesterday = (now - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+        now_mins = now.hour * 60 + now.minute
 
-        if not running_now and not sc.get("launch_outlook_on_schedule", True):
-            return None
+        with STATE_LOCK:
+            state = load_state()
+            slots = state.get("last_scheduled_slots") or {}
+            last_run_ts = float(state.get("last_run_ts", 0.0) or 0.0)
+            due_slot, consumed = find_due_schedule_slot(
+                times,
+                now,
+                slots,
+                last_run_ts=last_run_ts,
+                catchup_minutes=60,
+            )
+            if not due_slot:
+                return None
 
-        # Wait until Windows has been up for at least 2 minutes so AV/WSC & network finish initializing
-        if boot_grace_remaining_seconds(120.0) > 0:
-            return None
+            if not running_now and not sc.get("launch_outlook_on_schedule", True):
+                return None
 
-        for s in consumed:
-            slots[s] = today
-        state["last_scheduled_slots"] = slots
-        save_state(state)
+            # Wait until Windows has been up for at least 2 minutes so AV/WSC & network finish initializing
+            if boot_grace_remaining_seconds(120.0) > 0:
+                return None
+
+            for s in consumed:
+                slot_date = today
+                try:
+                    hh, mm = s.split(":", 1)
+                    if int(hh) * 60 + int(mm) > now_mins:
+                        slot_date = yesterday
+                except Exception:
+                    pass
+                slots[s] = slot_date
+            state["last_scheduled_slots"] = slots
+            save_state(state)
 
         if not self._min_interval_ok(sc):
             logger.info("Scheduled check %s skipped due to min_interval_minutes", due_slot)
@@ -5735,7 +5910,10 @@ class TrayMonitor:
 
         def _on_ready(icon: pystray.Icon) -> None:
             icon.visible = True
-            sync_installed_version_meta()
+            try:
+                sync_installed_version_meta()
+            except Exception as exc:
+                logger.warning("Failed to sync installed version metadata on tray startup: %s", exc)
             if self._just_updated:
                 self._notify(APP_NAME, f"Успішно оновлено до v{__version__}! Усі налаштування збережено.")
             threading.Thread(target=self._animator_loop, daemon=True).start()

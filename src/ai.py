@@ -13,6 +13,7 @@ import requests
 
 from .core import (
     RUN_MUTEX_NAME,
+    STATE_LOCK,
     append_run_history,
     get_seen_id_set,
     is_url_protocol_registered,
@@ -91,6 +92,54 @@ _INVOICE_PAID_OR_DUP_RE = re.compile(
     r"approved\s+for\s+payment|thank\s+you\s+for\s+your\s+payment|\breceipt\b|\bduplicate\b)",
     re.IGNORECASE,
 )
+
+_INVOICE_UNPAID_NEGATION_RE = re.compile(
+    r"(?:\b(?:ще|досі|поки|еще|пока)?\s*не\s+(?:оплачен\w*|сплачен\w*|погоджен\w*\s+оплат\w*|підтверджен\w*\s+оплат\w*|передан\w*\s+на\s+оплат\w*)"
+    r"|\b(?:not\s+(?:yet\s+|been\s+)?|un|to\s+be\s+)paid\b"
+    r"|\bpayment\s+(?:not\s+(?:yet\s+)?(?:received|confirmed|approved|processed)|pending|due|overdue)\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_invoice_settled_or_dup(text: str) -> bool:
+    """Return True if text indicates a paid/approved/duplicate invoice, ignoring negated unpaid phrasing."""
+    cleaned = _INVOICE_UNPAID_NEGATION_RE.sub(" ", text or "")
+    return bool(_INVOICE_PAID_OR_DUP_RE.search(cleaned))
+
+
+def _resolve_base_url(provider_name: str, base_url: str) -> str:
+    raw = (base_url or "").strip()
+    if raw:
+        return raw.rstrip("/")
+    defaults = {
+        "gemini": "https://generativelanguage.googleapis.com/v1beta",
+        "openai": "https://api.openai.com/v1",
+        "openai_compatible": "http://localhost:11434/v1",
+        "claude": "https://api.anthropic.com/v1",
+    }
+    return defaults.get(provider_name, "")
+
+
+def _extract_gemini_text(data: Dict[str, Any]) -> str:
+    candidates = data.get("candidates") or []
+    if not candidates or not isinstance(candidates[0], dict):
+        return ""
+    content = candidates[0].get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    if not isinstance(parts, list):
+        return ""
+    answer_parts = [
+        p.get("text", "")
+        for p in parts
+        if isinstance(p, dict) and not p.get("thought") and isinstance(p.get("text"), str)
+    ]
+    if answer_parts:
+        return "".join(answer_parts)
+    return "".join(
+        p.get("text", "")
+        for p in parts
+        if isinstance(p, dict) and isinstance(p.get("text"), str)
+    )
 
 JSON_SCHEMA_INSTRUCTIONS = """
 Return your answer STRICTLY as valid JSON (no markdown commentary before or after the JSON) with this structure:
@@ -329,12 +378,13 @@ def _call_gemini(
                 timeout=REQUEST_TIMEOUT_SEC,
                 max_retries=len(RETRY_DELAYS) if len(tried) == 1 else 0,
             )
-            candidates = resp.json().get("candidates") or []
+            data = resp.json()
+            candidates = data.get("candidates") or []
             if not candidates:
                 raise RuntimeError("Gemini API не повернув відповіді.")
             if len(tried) > 1:
                 logger.info("Used fallback Gemini model '%s'.", candidate)
-            text = "".join(p.get("text", "") for p in candidates[0].get("content", {}).get("parts", []))
+            text = _extract_gemini_text(data)
             return text, candidate
         except Exception as exc:
             if len(tried) == 1:
@@ -392,7 +442,9 @@ def _call_openai_style(
     choices = resp.json().get("choices") or []
     if not choices:
         raise RuntimeError("OpenAI API не повернув відповіді.")
-    return choices[0].get("message", {}).get("content", "")
+    msg_obj = choices[0].get("message") if isinstance(choices[0], dict) else None
+    content = msg_obj.get("content") if isinstance(msg_obj, dict) else ""
+    return str(content or "")
 
 
 def _call_claude(api_key: str, model: str, base_url: str, system_prompt: str, user_prompt: str) -> str:
@@ -420,7 +472,7 @@ def analyze_emails(
     pcfg = config.get("providers", {}).get(provider_name, {})
     api_key = (pcfg.get("api_key") or "").strip()
     model = parse_model_id(model_override or pcfg.get("model") or "")
-    base_url = (pcfg.get("base_url") or "").strip()
+    base_url = _resolve_base_url(provider_name, pcfg.get("base_url") or "")
 
     if not emails:
         return (
@@ -505,65 +557,68 @@ def fetch_available_models(config: Dict[str, Any]) -> List[Dict[str, str]]:
         raise ValueError(f"Спочатку введіть API-ключ для провайдера '{provider_name}'.")
 
     ranked: List[Tuple[int, str, Dict[str, str]]] = []
-    if provider_name == "gemini":
-        base = (base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
-        resp = requests.get(
-            f"{base}/models",
-            headers={"x-goog-api-key": api_key},
-            params={"pageSize": 200},
-            timeout=20,
-        )
-        if resp.status_code != 200:
-            raise RuntimeError(_format_http_error("Gemini API", resp))
-        for m in resp.json().get("models", []):
-            if "generateContent" not in m.get("supportedGenerationMethods", []):
-                continue
-            mid = str(m.get("name", "")).replace("models/", "").strip()
-            low = mid.lower()
-            if not mid or "gemini" not in low or any(s in low for s in GEMINI_SKIP_SUBSTRINGS):
-                continue
-            tier, lbl, prio = _classify_gemini_model(mid)
-            ranked.append((prio, mid, {"id": mid, "tier": tier, "tier_label": lbl}))
-
-    elif provider_name in ("openai", "openai_compatible"):
-        base = (base_url or ("https://api.openai.com/v1" if provider_name == "openai" else "http://localhost:11434/v1")).rstrip("/")
-        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-        resp = requests.get(f"{base}/models", headers=headers, timeout=20)
-        if resp.status_code != 200:
-            raise RuntimeError(_format_http_error("OpenAI API", resp))
-        is_local = any(h in base.lower() for h in ("localhost", "127.0.0.1"))
-        for m in resp.json().get("data") or []:
-            mid = str(m.get("id") or "").strip()
-            low = mid.lower()
-            if not mid:
-                continue
-            if provider_name == "openai":
-                if not any(low.startswith(p) for p in ("gpt-", "o1", "o3", "o4", "chatgpt")) or any(s in low for s in OPENAI_SKIP_SUBSTRINGS):
+    try:
+        if provider_name == "gemini":
+            base = _resolve_base_url("gemini", base_url)
+            resp = requests.get(
+                f"{base}/models",
+                headers={"x-goog-api-key": api_key},
+                params={"pageSize": 200},
+                timeout=20,
+            )
+            if resp.status_code != 200:
+                raise RuntimeError(_sanitize_secrets(_format_http_error("Gemini API", resp)))
+            for m in resp.json().get("models", []):
+                if "generateContent" not in m.get("supportedGenerationMethods", []):
                     continue
-                is_mini = "mini" in low or "nano" in low
-                ranked.append((10 if is_mini else 30, mid, {"id": mid, "tier": "paid", "tier_label": "Платна / дешева" if is_mini else "Платна / Pro"}))
-            else:
-                ranked.append((10, mid, {"id": mid, "tier": "free" if is_local else "paid", "tier_label": "Безкоштовна (локальна)" if is_local else "API модель"}))
+                mid = str(m.get("name", "")).replace("models/", "").strip()
+                low = mid.lower()
+                if not mid or "gemini" not in low or any(s in low for s in GEMINI_SKIP_SUBSTRINGS):
+                    continue
+                tier, lbl, prio = _classify_gemini_model(mid)
+                ranked.append((prio, mid, {"id": mid, "tier": tier, "tier_label": lbl}))
 
-    elif provider_name == "claude":
-        base = (base_url or "https://api.anthropic.com/v1").rstrip("/")
-        headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
-        resp = requests.get(f"{base}/models", headers=headers, timeout=20)
-        if resp.status_code != 200:
-            raise RuntimeError(_format_http_error("Claude API", resp))
-        for m in resp.json().get("data") or []:
-            mid = str(m.get("id") or "").strip()
-            low = mid.lower()
-            if not mid:
-                continue
-            if "haiku" in low:
-                ranked.append((10, mid, {"id": mid, "tier": "paid", "tier_label": "Платна / дешева"}))
-            elif "sonnet" in low:
-                ranked.append((20, mid, {"id": mid, "tier": "paid", "tier_label": "Платна / збалансована"}))
-            else:
-                ranked.append((30, mid, {"id": mid, "tier": "paid", "tier_label": "Платна / Pro"}))
-    else:
-        raise ValueError(f"Невідомий провайдер: {provider_name}")
+        elif provider_name in ("openai", "openai_compatible"):
+            base = _resolve_base_url(provider_name, base_url)
+            headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+            resp = requests.get(f"{base}/models", headers=headers, timeout=20)
+            if resp.status_code != 200:
+                raise RuntimeError(_sanitize_secrets(_format_http_error("OpenAI API", resp)))
+            is_local = _is_local_base_url(base)
+            for m in resp.json().get("data") or []:
+                mid = str(m.get("id") or "").strip()
+                low = mid.lower()
+                if not mid:
+                    continue
+                if provider_name == "openai":
+                    if not any(low.startswith(p) for p in ("gpt-", "o1", "o3", "o4", "chatgpt")) or any(s in low for s in OPENAI_SKIP_SUBSTRINGS):
+                        continue
+                    is_mini = "mini" in low or "nano" in low
+                    ranked.append((10 if is_mini else 30, mid, {"id": mid, "tier": "paid", "tier_label": "Платна / дешева" if is_mini else "Платна / Pro"}))
+                else:
+                    ranked.append((10, mid, {"id": mid, "tier": "free" if is_local else "paid", "tier_label": "Безкоштовна (локальна)" if is_local else "API модель"}))
+
+        elif provider_name == "claude":
+            base = _resolve_base_url("claude", base_url)
+            headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+            resp = requests.get(f"{base}/models", headers=headers, timeout=20)
+            if resp.status_code != 200:
+                raise RuntimeError(_sanitize_secrets(_format_http_error("Claude API", resp)))
+            for m in resp.json().get("data") or []:
+                mid = str(m.get("id") or "").strip()
+                low = mid.lower()
+                if not mid:
+                    continue
+                if "haiku" in low:
+                    ranked.append((10, mid, {"id": mid, "tier": "paid", "tier_label": "Платна / дешева"}))
+                elif "sonnet" in low:
+                    ranked.append((20, mid, {"id": mid, "tier": "paid", "tier_label": "Платна / збалансована"}))
+                else:
+                    ranked.append((30, mid, {"id": mid, "tier": "paid", "tier_label": "Платна / Pro"}))
+        else:
+            raise ValueError(f"Невідомий провайдер: {provider_name}")
+    except requests.RequestException as exc:
+        raise RuntimeError(_sanitize_secrets(f"Помилка мережі при завантаженні моделей: {exc}")) from exc
 
     ranked.sort(key=lambda x: (x[0], x[1]))
     return [x[2] for x in ranked]
@@ -574,7 +629,7 @@ def test_connection(config: Dict[str, Any]) -> Tuple[bool, str]:
     pcfg = config.get("providers", {}).get(provider_name, {})
     api_key = (pcfg.get("api_key") or "").strip()
     model = parse_model_id(pcfg.get("model") or "")
-    base_url = (pcfg.get("base_url") or "").strip()
+    base_url = _resolve_base_url(provider_name, pcfg.get("base_url") or "")
 
     if provider_name != "openai_compatible" and not api_key:
         return False, f"Введіть API-ключ для {provider_name}."
@@ -583,9 +638,8 @@ def test_connection(config: Dict[str, Any]) -> Tuple[bool, str]:
 
     try:
         if provider_name == "gemini":
-            base = (base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
             resp = requests.post(
-                f"{base}/models/{model}:generateContent",
+                f"{base_url}/models/{model}:generateContent",
                 headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
                 json={
                     "contents": [{"role": "user", "parts": [{"text": "Reply with exactly: OK"}]}],
@@ -595,8 +649,7 @@ def test_connection(config: Dict[str, Any]) -> Tuple[bool, str]:
             )
             if resp.status_code != 200:
                 return False, _sanitize_secrets(_format_http_error("Gemini API", resp))
-            parts = (resp.json().get("candidates") or [{}])[0].get("content", {}).get("parts", [])
-            reply = "".join(p.get("text", "") for p in parts)
+            reply = _extract_gemini_text(resp.json())
         elif provider_name in ("openai", "openai_compatible"):
             reply = _call_openai_style(api_key, model, base_url, "Connectivity test.", "Reply with exactly: OK", expect_json=False)
         elif provider_name == "claude":
@@ -687,6 +740,7 @@ def _enrich_with_links(analysis: Dict[str, Any], emails: List[EmailMessage], sta
         for item in analysis.get(section) or []:
             if not isinstance(item, dict):
                 continue
+            item.pop("open_url", None)
             msg = _match_email(item, emails)
             if msg is not None:
                 if msg.entry_id in seen_entry_ids:
@@ -707,8 +761,7 @@ def _enrich_with_links(analysis: Dict[str, Any], emails: List[EmailMessage], sta
                     item["reply_status"] = f"Переслано ({msg.reply_time_str})" if msg.reply_time_str else "Переслано"
                 else:
                     item["reply_status"] = "Без відповіді"
-                if msg.attachments and not item.get("attachments"):
-                    item["attachments"] = msg.attachments
+                item["attachments"] = list(msg.attachments)
 
                 if msg.replied or msg.forwarded:
                     demoted.append(
@@ -728,12 +781,16 @@ def _enrich_with_links(analysis: Dict[str, Any], emails: List[EmailMessage], sta
                         }
                     )
                     continue
+            else:
+                raw_atts = item.get("attachments")
+                item["attachments"] = [str(a) for a in raw_atts if a] if isinstance(raw_atts, list) else []
             kept.append(item)
         analysis[section] = kept
 
     enriched_fyi: List[Dict[str, Any]] = []
     rescued_invoices: List[Dict[str, Any]] = []
     for item in fyi_list:
+        item.pop("open_url", None)
         msg = _match_email(item, emails)
         if msg is not None:
             if msg.entry_id in seen_entry_ids:
@@ -763,16 +820,12 @@ def _enrich_with_links(analysis: Dict[str, Any], emails: List[EmailMessage], sta
                     or any(INVOICE_RESCUE_RE.search(a) for a in msg.attachments)
                 )
                 summary_txt = str(item.get("summary") or "")
-                is_settled_or_dup = bool(
-                    _INVOICE_PAID_OR_DUP_RE.search(msg.subject)
-                    or _INVOICE_PAID_OR_DUP_RE.search(summary_txt)
-                )
+                is_settled_or_dup = _is_invoice_settled_or_dup(f"{msg.subject} {summary_txt}")
                 if is_inv and not is_settled_or_dup:
                     item["sender"] = _authoritative_sender(msg)
                     item.setdefault("amount", "")
                     item.setdefault("due_date", "")
-                    if msg.attachments and not item.get("attachments"):
-                        item["attachments"] = msg.attachments
+                    item["attachments"] = list(msg.attachments)
                     rescued_invoices.append(item)
                     continue
         enriched_fyi.append(item)
@@ -834,7 +887,7 @@ def _analyze_and_enrich(
     ordered = sorted(emails, key=lambda m: m.received_time)
 
     prov = cfg.get("provider", "gemini")
-    base_url = str(cfg.get("providers", {}).get(prov, {}).get("base_url") or "")
+    base_url = _resolve_base_url(prov, str(cfg.get("providers", {}).get(prov, {}).get("base_url") or ""))
     batch_size = (
         LOCAL_EMAILS_PER_AI_BATCH
         if prov == "openai_compatible" and _is_local_base_url(base_url)
@@ -876,14 +929,23 @@ def _analyze_and_enrich(
     def _remove_item(sec_name: str, target_item: Dict[str, Any]) -> None:
         merged[sec_name] = [it for it in merged[sec_name] if it is not target_item]
 
-    def _can_supersede(old_sec: str, new_sec: str, new_item: Dict[str, Any]) -> bool:
-        if sec_priority.get(new_sec, 0) >= sec_priority.get(old_sec, 0):
+    def _can_supersede(
+        old_sec: str, old_item: Dict[str, Any], new_sec: str, new_item: Dict[str, Any]
+    ) -> bool:
+        old_ts = float(old_item.get("_received_ts") or 0.0)
+        new_ts = float(new_item.get("_received_ts") or 0.0)
+        is_older = bool(old_ts and new_ts and new_ts < old_ts)
+        if sec_priority.get(new_sec, 0) > sec_priority.get(old_sec, 0):
             return True
+        if sec_priority.get(new_sec, 0) == sec_priority.get(old_sec, 0):
+            return not is_older
+        if is_older:
+            return False
         if bool(new_item.get("_handled")):
             return True
         if old_sec == "invoices":
             txt = f"{new_item.get('subject', '')} {new_item.get('summary', '')}"
-            if _INVOICE_PAID_OR_DUP_RE.search(txt):
+            if _is_invoice_settled_or_dup(txt):
                 return True
         return False
 
@@ -917,7 +979,7 @@ def _analyze_and_enrich(
 
                 if prev_match is not None:
                     old_sec, old_item = prev_match
-                    if not _can_supersede(old_sec, sec, item):
+                    if not _can_supersede(old_sec, old_item, sec, item):
                         continue
                     _remove_item(old_sec, old_item)
 
@@ -1055,6 +1117,21 @@ def run_check(
     cfg = config if config is not None else load_config()
     state = load_state()
 
+    def _persist_run_state(st: Dict[str, Any]) -> None:
+        with STATE_LOCK:
+            latest = load_state()
+            disk_slots = latest.get("last_scheduled_slots")
+            if isinstance(disk_slots, dict):
+                mem_slots = st.get("last_scheduled_slots")
+                merged_slots = dict(disk_slots)
+                if isinstance(mem_slots, dict):
+                    merged_slots.update(mem_slots)
+                st["last_scheduled_slots"] = merged_slots
+            disk_upd = float(latest.get("last_update_check_ts", 0.0) or 0.0)
+            mem_upd = float(st.get("last_update_check_ts", 0.0) or 0.0)
+            st["last_update_check_ts"] = max(disk_upd, mem_upd)
+            save_state(st)
+
     try:
         if getattr(sys, "frozen", False) or not is_url_protocol_registered():
             try:
@@ -1091,9 +1168,12 @@ def run_check(
                 msg = f"Нових листів немає (усі {skipped_seen} за {lh} год. уже проаналізовано)"
             else:
                 msg = f"За останні {lh} год. переглянуто {scanned} лист., усі відсіяно фільтрами"
-            state.update({"last_run_ts": time.time(), "last_run_str": now_str, "last_status": f"{msg} ({now_str})"})
+            upd: Dict[str, Any] = {"last_run_str": now_str, "last_status": f"{msg} ({now_str})"}
+            if not offline_preview:
+                upd["last_run_ts"] = time.time()
+            state.update(upd)
             append_run_history(state, "empty", trigger_label, msg)
-            save_state(state)
+            _persist_run_state(state)
             logger.info("%s (%s)", msg, trigger_label)
             return {"ok": True, "delivered": False, "message": msg, "stats": stats}
 
@@ -1134,7 +1214,7 @@ def run_check(
                 # Persist links & seen_ids immediately after each delivered mailbox so later failures never break links
                 if not offline_preview:
                     mark_ids_seen(state, [m.entry_id for m in store_emails])
-                save_state(state)
+                _persist_run_state(state)
         elif len(by_store) > 1:
             lookback_hours = effective_lh
             provider_name = cfg.get("provider", "gemini")
@@ -1237,9 +1317,12 @@ def run_check(
 
         if not delivered_list:
             msg = f"Важливих листів немає (перевірено {len(emails)}, усе відсіяно — дайджест не створювався)"
-            state.update({"last_run_ts": time.time(), "last_run_str": now_str, "last_status": f"{msg} ({now_str})"})
+            upd_empty: Dict[str, Any] = {"last_run_str": now_str, "last_status": f"{msg} ({now_str})"}
+            if not offline_preview:
+                upd_empty["last_run_ts"] = time.time()
+            state.update(upd_empty)
             append_run_history(state, "empty", trigger_label, f"Перевірено {len(emails)} — усе відсіяно (лист не створено)", details=msg)
-            save_state(state)
+            _persist_run_state(state)
             logger.info("%s (%s)", msg, trigger_label)
             return {
                 "ok": True,
@@ -1260,9 +1343,12 @@ def run_check(
             f"важливих {total_important}, рахунків {total_invoices} -> {dest_summary}"
         )
         short_hist = f"{len(emails)} лист. → терм. {total_urgent}, важл. {total_important}, рах. {total_invoices}, до від. {total_fyi}"
-        state.update({"last_run_ts": time.time(), "last_run_str": now_str, "last_status": full_status})
+        upd_ok: Dict[str, Any] = {"last_run_str": now_str, "last_status": full_status}
+        if not offline_preview:
+            upd_ok["last_run_ts"] = time.time()
+        state.update(upd_ok)
         append_run_history(state, "ok", trigger_label, short_hist, details=full_status)
-        save_state(state)
+        _persist_run_state(state)
         logger.info(full_status)
         return {
             "ok": True,
@@ -1277,16 +1363,16 @@ def run_check(
         safe_exc = _sanitize_secrets(str(exc))
         err_short = " ".join(safe_exc.split())
         try:
-            # Keep in-memory state (links & seen_ids from already-delivered batches) instead of discarding it
+            # Keep in-memory state (links & seen_ids from already-delivered batches) and preserve
+            # prior last_run_ts so weekend/outage lookback extension still works on the next run.
             state.update(
                 {
-                    "last_run_ts": time.time(),
                     "last_run_str": now_str,
                     "last_status": f"Помилка ({now_str}): {err_short[:140]}",
                 }
             )
             append_run_history(state, "error", trigger_label, err_short[:200], details=safe_exc)
-            save_state(state)
+            _persist_run_state(state)
         except Exception:
             pass
         raise RuntimeError(safe_exc) from exc

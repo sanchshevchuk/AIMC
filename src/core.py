@@ -13,7 +13,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import uuid
 import winreg
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -31,6 +33,7 @@ HISTORY_MAX_ITEMS = 30
 UNINSTALL_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\AIMailChecker"
 STOP_EVENT_NAME = "Local\\AIMailCheckerStopEvent"
 RUN_MUTEX_NAME = "Local\\AIMailCheckerRunMutex"
+STATE_LOCK = threading.RLock()
 
 DEFAULT_PROMPT = (
     "Analyze the incoming emails and help the mailbox owner make sure nothing important is missed.\n"
@@ -466,13 +469,25 @@ def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any
 
 def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    tmp_path = path.with_name(
+        f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+    )
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, path)
+        last_err: Optional[OSError] = None
+        for attempt in range(6):
+            try:
+                os.replace(tmp_path, path)
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.03 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
     except Exception:
         try:
             if tmp_path.exists():
@@ -556,41 +571,66 @@ def _empty_state() -> Dict[str, Any]:
     }
 
 
-def load_state() -> Dict[str, Any]:
-    path = get_state_path()
-    if not path.exists():
-        return _empty_state()
+def _safe_float_ts(val: Any) -> float:
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            raise ValueError("state root is not a JSON object")
-        for k, v in _empty_state().items():
-            data.setdefault(k, v)
-        return data
-    except Exception as exc:
-        _backup_corrupt_file(path, exc)
-        return _empty_state()
+        return float(val)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def load_state() -> Dict[str, Any]:
+    with STATE_LOCK:
+        path = get_state_path()
+        if not path.exists():
+            return _empty_state()
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("state root is not a JSON object")
+            defaults = _empty_state()
+            for k, v in defaults.items():
+                cur = data.get(k)
+                if isinstance(v, dict):
+                    data[k] = cur if isinstance(cur, dict) else {}
+                elif isinstance(v, list):
+                    data[k] = cur if isinstance(cur, list) else []
+                elif isinstance(v, (int, float)):
+                    data[k] = _safe_float_ts(cur) if cur is not None else v
+                else:
+                    data.setdefault(k, v)
+            return data
+        except Exception as exc:
+            _backup_corrupt_file(path, exc)
+            return _empty_state()
 
 
 def save_state(state: Dict[str, Any]) -> None:
-    now = time.time()
-    state["seen_ids"] = {
-        k: v
-        for k, v in state.get("seen_ids", {}).items()
-        if isinstance(v, (int, float)) and now - v <= RETENTION_SECONDS
-    }
-    state["links"] = {
-        k: v
-        for k, v in state.get("links", {}).items()
-        if isinstance(v, dict) and now - float(v.get("ts", 0)) <= LINK_RETENTION_SECONDS
-    }
-    history = state.get("history")
-    if isinstance(history, list):
-        state["history"] = [h for h in history if isinstance(h, dict)][:HISTORY_MAX_ITEMS]
-    else:
-        state["history"] = []
-    _atomic_write_json(get_state_path(), state)
+    with STATE_LOCK:
+        now = time.time()
+        raw_seen = state.get("seen_ids")
+        seen_dict = raw_seen if isinstance(raw_seen, dict) else {}
+        state["seen_ids"] = {
+            k: v
+            for k, v in seen_dict.items()
+            if isinstance(v, (int, float)) and now - v <= RETENTION_SECONDS
+        }
+        raw_links = state.get("links")
+        links_dict = raw_links if isinstance(raw_links, dict) else {}
+        state["links"] = {
+            k: v
+            for k, v in links_dict.items()
+            if isinstance(v, dict) and now - _safe_float_ts(v.get("ts", 0)) <= LINK_RETENTION_SECONDS
+        }
+        raw_slots = state.get("last_scheduled_slots")
+        if not isinstance(raw_slots, dict):
+            state["last_scheduled_slots"] = {}
+        history = state.get("history")
+        if isinstance(history, list):
+            state["history"] = [h for h in history if isinstance(h, dict)][:HISTORY_MAX_ITEMS]
+        else:
+            state["history"] = []
+        _atomic_write_json(get_state_path(), state)
 
 
 def append_run_history(
@@ -617,12 +657,16 @@ def append_run_history(
 
 
 def get_seen_id_set(state: Dict[str, Any]) -> Set[str]:
-    return set(state.get("seen_ids", {}).keys())
+    seen = state.get("seen_ids")
+    return set(seen.keys()) if isinstance(seen, dict) else set()
 
 
 def mark_ids_seen(state: Dict[str, Any], entry_ids: Iterable[str]) -> None:
     now = time.time()
-    seen = state.setdefault("seen_ids", {})
+    seen = state.get("seen_ids")
+    if not isinstance(seen, dict):
+        seen = {}
+        state["seen_ids"] = seen
     for eid in entry_ids:
         if eid:
             seen[eid] = now
@@ -630,7 +674,11 @@ def mark_ids_seen(state: Dict[str, Any], entry_ids: Iterable[str]) -> None:
 
 def register_email_link(state: Dict[str, Any], entry_id: str, store_id: str = "") -> str:
     token = hashlib.sha256(f"{store_id}:{entry_id}".encode("utf-8")).hexdigest()[:12]
-    state.setdefault("links", {})[token] = {
+    links = state.get("links")
+    if not isinstance(links, dict):
+        links = {}
+        state["links"] = links
+    links[token] = {
         "entry_id": entry_id,
         "store_id": store_id,
         "ts": time.time(),
@@ -639,7 +687,8 @@ def register_email_link(state: Dict[str, Any], entry_id: str, store_id: str = ""
 
 
 def resolve_email_link(token: str) -> Optional[Tuple[str, str]]:
-    entry = load_state().get("links", {}).get(token)
+    links = load_state().get("links")
+    entry = links.get(token) if isinstance(links, dict) else None
     if not isinstance(entry, dict):
         return None
     eid = str(entry.get("entry_id") or "")
@@ -700,20 +749,25 @@ def register_url_protocol(include_trust: bool = False) -> None:
     _register_protocol_cmd(_join_cmd(exe, base_args, '--open "%1"'), include_trust=include_trust)
 
 
-def is_aimail_protocol_trusted() -> bool:
-    """True only when aimail: exists under Office Policies Trusted Protocols (which Outlook actually honors)."""
+def _is_aimail_protocol_trusted_in_hive(root: int) -> bool:
     for office_ver in ("16.0", "15.0", "14.0"):
         subkey = (
             rf"Software\Policies\Microsoft\Office\{office_ver}\Common\Security"
             rf"\Trusted Protocols\All Applications\aimail:"
         )
-        for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
-            try:
-                with winreg.OpenKey(root, subkey, 0, winreg.KEY_READ):
-                    return True
-            except OSError:
-                continue
+        try:
+            with winreg.OpenKey(root, subkey, 0, winreg.KEY_READ):
+                return True
+        except OSError:
+            continue
     return False
+
+
+def is_aimail_protocol_trusted() -> bool:
+    """True only when aimail: exists under Office Policies Trusted Protocols (which Outlook actually honors)."""
+    return _is_aimail_protocol_trusted_in_hive(winreg.HKEY_CURRENT_USER) or _is_aimail_protocol_trusted_in_hive(
+        winreg.HKEY_LOCAL_MACHINE
+    )
 
 
 def _write_and_launch_add_trust_reg() -> Path:
@@ -780,7 +834,13 @@ def remove_trust_aimail_protocol() -> Tuple[bool, str]:
         ):
             _delete_reg_tree(winreg.HKEY_CURRENT_USER, prefix)
 
-    if not is_aimail_protocol_trusted():
+    if not _is_aimail_protocol_trusted_in_hive(winreg.HKEY_CURRENT_USER):
+        if _is_aimail_protocol_trusted_in_hive(winreg.HKEY_LOCAL_MACHINE):
+            return (
+                False,
+                "Запис trust_aimail_protocol задано на рівні системи (HKLM / групова політика) — "
+                "видалити його може лише адміністратор.",
+            )
         return (
             True,
             "Запис trust_aimail_protocol видалено з Office Trusted Protocols.\n\n"
@@ -882,12 +942,21 @@ def find_due_schedule_slot(
             continue
         seen_slots.add(slot_str)
 
-        if slots_done.get(slot_str) == today or slots_done.get(text) == today:
-            continue
-
         slot_dt = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
         elapsed = (now - slot_dt).total_seconds()
-        if elapsed < 0 or elapsed > catchup_sec:
+        if elapsed < 0:
+            prev_dt = slot_dt - datetime.timedelta(days=1)
+            prev_elapsed = (now - prev_dt).total_seconds()
+            if 0 <= prev_elapsed <= catchup_sec:
+                slot_dt = prev_dt
+                elapsed = prev_elapsed
+            else:
+                continue
+        elif elapsed > catchup_sec:
+            continue
+
+        slot_date = slot_dt.strftime("%Y-%m-%d")
+        if slots_done.get(slot_str) in (slot_date, today) or slots_done.get(text) in (slot_date, today):
             continue
 
         if last_run_ts and float(last_run_ts) >= slot_dt.timestamp():
@@ -942,13 +1011,15 @@ def is_url_protocol_registered() -> bool:
 
 
 def cleanup_stale_update_backups() -> None:
-    """Remove leftover AIMailChecker.exe.old rollback backups after a clean boot."""
-    try:
-        old_exe = get_app_dir() / "AIMailChecker.exe.old"
-        if old_exe.exists():
-            old_exe.unlink()
-    except Exception:
-        pass
+    """Remove leftover AIMailChecker.exe.old/.new rollback backups after a clean boot."""
+    app_dir = get_app_dir()
+    for fname in ("AIMailChecker.exe.old", "AIMailChecker.exe.new"):
+        try:
+            stale = app_dir / fname
+            if stale.exists():
+                stale.unlink()
+        except Exception:
+            pass
 
 
 def signal_running_tray_to_stop(wait_sec: float = 2.0) -> None:
@@ -1028,7 +1099,7 @@ def close_other_app_windows(wait_sec: float = 0.5) -> int:
             buf = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, buf, length + 1)
             title = buf.value or ""
-            if not title.startswith(APP_NAME):
+            if not is_frozen and not title.startswith(APP_NAME):
                 return True
             if pid_int not in pid_exe_cache:
                 pid_exe_cache[pid_int] = _get_process_image_name(pid_int)
@@ -1137,9 +1208,35 @@ def install_per_user(
         install_dir = get_per_user_install_dir()
         install_dir.mkdir(parents=True, exist_ok=True)
         src_exe = Path(sys.executable).resolve()
-        dst_exe = install_dir / "AIMailChecker.exe"
-        if src_exe != dst_exe:
-            shutil.copy2(src_exe, dst_exe)
+        dst_exe = (install_dir / "AIMailChecker.exe").resolve()
+        same_binary = False
+        if dst_exe.exists():
+            try:
+                same_binary = os.path.samefile(src_exe, dst_exe)
+            except OSError:
+                same_binary = src_exe == dst_exe
+        if not same_binary:
+            tmp_exe = install_dir / f"AIMailChecker.exe.tmp.{os.getpid()}"
+            try:
+                shutil.copy2(src_exe, tmp_exe)
+                last_err: Optional[OSError] = None
+                for attempt in range(10):
+                    try:
+                        os.replace(tmp_exe, dst_exe)
+                        last_err = None
+                        break
+                    except PermissionError as exc:
+                        last_err = exc
+                        time.sleep(0.3)
+                if last_err is not None:
+                    raise last_err
+            except Exception:
+                try:
+                    if tmp_exe.exists():
+                        tmp_exe.unlink()
+                except Exception:
+                    pass
+                raise
         assets_dst = install_dir / "assets"
         assets_dst.mkdir(parents=True, exist_ok=True)
         for icon_name in ("app.ico", "uninstall.ico"):
@@ -1216,42 +1313,52 @@ def install_per_user(
 
     cfg_file = install_dir / "config.json"
     existing_cfg: Dict[str, Any] = copy.deepcopy(DEFAULT_CONFIG)
-    if cfg_file.exists():
+    skip_cfg_write = False
+    cfg_existed = cfg_file.exists()
+    if cfg_existed:
         try:
             with open(cfg_file, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
             if isinstance(loaded, dict):
                 existing_cfg = _deep_merge(DEFAULT_CONFIG, loaded)
-        except Exception as exc:
-            logger.warning("Failed to read existing config.json during install: %s", exc)
+            else:
+                raise ValueError("config root is not a JSON object")
+        except (json.JSONDecodeError, ValueError) as exc:
+            logger.warning("Corrupt config.json during install, backing up before reset: %s", exc)
+            _backup_corrupt_file(cfg_file, exc)
+            cfg_existed = False
+        except OSError as exc:
+            logger.warning("Failed to read existing config.json during install (preserving file): %s", exc)
+            skip_cfg_write = True
 
-    existing_cfg.setdefault("schedule", {})["autostart_windows"] = bool(enable_autostart)
-    if language and not cfg_file.exists():
-        existing_cfg.setdefault("prompt", {})["language"] = str(language)
+    if not skip_cfg_write:
+        existing_cfg.setdefault("schedule", {})["autostart_windows"] = bool(enable_autostart)
+        if language and not cfg_existed:
+            existing_cfg.setdefault("prompt", {})["language"] = str(language)
 
-    # Auto-detect and pre-fill target_store for AI Digest if not set yet
-    ol_cfg = existing_cfg.setdefault("outlook", {})
-    if not str(ol_cfg.get("target_store") or "").strip():
+        # Auto-detect and pre-fill target_store for AI Digest if not set yet
+        ol_cfg = existing_cfg.setdefault("outlook", {})
+        if not str(ol_cfg.get("target_store") or "").strip():
+            try:
+                from .outlook import list_stores
+
+                stores = list_stores()
+                chosen = next((s["display_name"] for s in stores if s.get("is_default") and s.get("has_inbox")), "")
+                if not chosen:
+                    chosen = next((s["display_name"] for s in stores if s.get("is_default")), "")
+                if not chosen:
+                    chosen = next((s["display_name"] for s in stores if s.get("has_inbox")), "")
+                if not chosen and stores:
+                    chosen = str(stores[0].get("display_name") or "")
+                if chosen:
+                    ol_cfg["target_store"] = chosen
+            except Exception as exc:
+                logger.debug("Skipping auto target_store detection during install: %s", exc)
+
         try:
-            from .outlook import list_stores
-
-            stores = list_stores()
-            chosen = next((s["display_name"] for s in stores if s.get("is_default") and s.get("has_inbox")), "")
-            if not chosen:
-                chosen = next((s["display_name"] for s in stores if s.get("is_default")), "")
-            if not chosen:
-                chosen = next((s["display_name"] for s in stores if s.get("has_inbox")), "")
-            if not chosen and stores:
-                chosen = str(stores[0].get("display_name") or "")
-            if chosen:
-                ol_cfg["target_store"] = chosen
+            _atomic_write_json(cfg_file, _encrypt_config_secrets(existing_cfg))
         except Exception as exc:
-            logger.debug("Skipping auto target_store detection during install: %s", exc)
-
-    try:
-        _atomic_write_json(cfg_file, _encrypt_config_secrets(existing_cfg))
-    except Exception as exc:
-        logger.warning("Failed to write config.json during install: %s", exc)
+            logger.warning("Failed to write config.json during install: %s", exc)
 
     _report(
         100,
@@ -1348,7 +1455,7 @@ def uninstall_per_user(quiet: bool = False, keep_config: Optional[bool] = None) 
             _delete_reg_tree(winreg.HKEY_CURRENT_USER, prefix)
 
     policies_reg_opened = False
-    if is_aimail_protocol_trusted() and not quiet:
+    if _is_aimail_protocol_trusted_in_hive(winreg.HKEY_CURRENT_USER) and not quiet:
         try:
             _write_and_launch_remove_trust_reg()
             policies_reg_opened = True

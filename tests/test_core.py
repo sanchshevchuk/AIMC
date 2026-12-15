@@ -459,6 +459,52 @@ class TestCoreStorageAndSecurity(unittest.TestCase):
             # Second call returns cached tuple
             self.assertIs(ui._get_tray_animation(state)[0], frames)
 
+    def test_concurrent_atomic_state_writes_and_null_state_recovery(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            errors = []
+
+            def writer(idx: int) -> None:
+                try:
+                    for j in range(10):
+                        core.save_state({"seen_ids": {f"k_{idx}_{j}": 9999999999.0}, "links": {}, "history": []})
+                except Exception as exc:
+                    errors.append(exc)
+
+            with patch.object(core, "get_state_path", return_value=state_path):
+                threads = [threading.Thread(target=writer, args=(i,)) for i in range(6)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                self.assertEqual(errors, [])
+
+                # Null fields and bad link ts must not crash load_state/save_state
+                state_path.write_text(
+                    json.dumps({"seen_ids": None, "links": {"tok": {"entry_id": "e1", "ts": "bad"}}, "history": None}),
+                    encoding="utf-8",
+                )
+                st = core.load_state()
+                self.assertEqual(st["seen_ids"], {})
+                self.assertEqual(st["history"], [])
+                core.save_state(st)
+
+    def test_find_due_schedule_slot_midnight_catchup(self) -> None:
+        import datetime
+
+        # Slot at 23:45 on Dec 15, wake up at 00:10 on Dec 16 -> due within 60 min catch-up
+        now = datetime.datetime(2026, 12, 16, 0, 10, 0)
+        old_ts = datetime.datetime(2026, 12, 15, 20, 0, 0).timestamp()
+        slot, consumed = core.find_due_schedule_slot(["23:45"], now, {}, last_run_ts=old_ts, catchup_minutes=60)
+        self.assertEqual(slot, "23:45")
+        self.assertEqual(consumed, ["23:45"])
+
+        # Already marked done for Dec 15 -> skipped
+        slot2, _ = core.find_due_schedule_slot(["23:45"], now, {"23:45": "2026-12-15"}, last_run_ts=old_ts, catchup_minutes=60)
+        self.assertIsNone(slot2)
+
 
 if __name__ == "__main__":
     unittest.main()

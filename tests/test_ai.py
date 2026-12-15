@@ -391,6 +391,142 @@ class TestAISecurityAndReliability(unittest.TestCase):
         _, html_gap = build_digest_email(gap_analysis, base_stats, "gemini / flash", 24, lang="uk")
         self.assertIn("3 лист(ів) не класифіковано ШІ", html_gap)
 
+    def test_url_injection_stripped_and_attachments_validated(self) -> None:
+        from src.outlook import build_digest_email, _reply_badge
+
+        state = core._empty_state()
+        m1 = _make_email(1, subject="Real email")
+        m1.attachments = ["invoice.pdf"]
+        analysis = {
+            "overall_summary": "Summary",
+            "urgent": [
+                {"email_index": 99, "subject": "Fake alert", "summary": "Click", "open_url": "https://evil.example/phish", "attachments": "inv.pdf"},
+            ],
+            "invoices": [
+                {"email_index": 1, "subject": "Real email", "summary": "Pay", "attachments": "corrupt_string"},
+            ],
+            "important": [],
+            "fyi": [
+                {"email_index": 98, "subject": "UNC leak", "summary": "Look", "open_url": "file://attacker/share/a.doc"},
+            ],
+            "skipped_count": 0,
+        }
+        ai._enrich_with_links(analysis, [m1], state)
+        self.assertNotIn("open_url", analysis["urgent"][0])
+        self.assertEqual(analysis["urgent"][0]["attachments"], [])
+        self.assertEqual(analysis["invoices"][0]["attachments"], ["invoice.pdf"])
+        self.assertNotIn("open_url", analysis["fyi"][0])
+
+        # Even if raw malicious URLs reach build_digest_email directly, only aimail://open/ renders as <a>
+        raw_analysis = {
+            "overall_summary": "Summary",
+            "urgent": [{"subject": "Phish", "sender": "x@y.z", "summary": "S", "open_url": "https://evil.example/x", "attachments": "badstr"}],
+            "invoices": [],
+            "important": [],
+            "fyi": [{"subject": "File", "sender": "x@y.z", "summary": "S", "open_url": "file://evil/share"}],
+            "skipped_count": 0,
+        }
+        stats = {"stores_checked": 1, "store_names": ["work@example.com"], "collected": 2, "skipped_bulk": 0, "skipped_sender": 0}
+        _, html_body = build_digest_email(raw_analysis, stats, "gemini / flash", 24, lang="en")
+        self.assertNotIn("https://evil.example", html_body)
+        self.assertNotIn("file://evil", html_body)
+        # _reply_badge must not falsely match "no" inside words like "note"
+        self.assertTrue(_reply_badge("Replied (note)", "15.12.2026 09:00", lang="en"))
+        self.assertEqual(_reply_badge("No reply", "15.12.2026 09:00", lang="en"), "")
+
+    def test_negated_invoice_phrases_not_treated_as_paid(self) -> None:
+        self.assertFalse(ai._is_invoice_settled_or_dup("Рахунок ще не оплачено"))
+        self.assertFalse(ai._is_invoice_settled_or_dup("Рахунок досі не сплачено"))
+        self.assertFalse(ai._is_invoice_settled_or_dup("Invoice not yet paid"))
+        self.assertFalse(ai._is_invoice_settled_or_dup("Invoice to be paid by Friday"))
+        self.assertTrue(ai._is_invoice_settled_or_dup("Рахунок оплачено сьогодні"))
+        self.assertTrue(ai._is_invoice_settled_or_dup("Already paid — receipt attached"))
+        self.assertTrue(ai._is_invoice_settled_or_dup("Рахунок ще не оплачено (дублікат)"))
+
+    def test_older_handled_email_cannot_supersede_newer_urgent(self) -> None:
+        base_dt = datetime.datetime(2026, 12, 13, 8, 0)
+        emails = []
+        # 22 emails -> multi-chunk path; chunk 1 has BOTH older replied email (t+1m) and newer urgent (t+2m) in same conv
+        m_old_replied = _make_email(1, subject="Contract X", conv_id="CONV_SAME", replied=True)
+        m_old_replied.received_time = base_dt + datetime.timedelta(minutes=1)
+        m_new_urgent = _make_email(2, subject="RE: Contract X", conv_id="CONV_SAME", replied=False)
+        m_new_urgent.received_time = base_dt + datetime.timedelta(minutes=2)
+        emails.extend([m_old_replied, m_new_urgent])
+        for i in range(3, 23):
+            m = _make_email(i, subject=f"Filler {i}", conv_id=f"CONV_{i}")
+            m.received_time = base_dt + datetime.timedelta(minutes=i)
+            emails.append(m)
+
+        chunk1_res = {
+            "overall_summary": "c1",
+            "urgent": [{"email_index": 2, "summary": "New urgent follow-up"}],
+            "invoices": [],
+            "important": [],
+            "fyi": [{"email_index": 1, "summary": "Older replied message"}],
+            "skipped_count": 18,
+        }
+        chunk2_res = {"overall_summary": "c2", "urgent": [], "invoices": [], "important": [], "fyi": [], "skipped_count": 2}
+        with patch.object(ai, "analyze_emails", side_effect=[(chunk1_res, "m"), (chunk2_res, "m")]):
+            merged, _ = ai._analyze_and_enrich(emails, core.DEFAULT_CONFIG, core._empty_state(), offline_preview=False)
+
+        self.assertEqual([it["subject"] for it in merged["urgent"]], ["RE: Contract X"])
+
+    def test_openai_compatible_defaults_to_localhost_and_gemini_thought_parts(self) -> None:
+        self.assertEqual(ai._resolve_base_url("openai_compatible", ""), "http://localhost:11434/v1")
+        self.assertEqual(ai._resolve_base_url("openai", ""), "https://api.openai.com/v1")
+
+        # Gemini thought parts filtered & content=None safe
+        self.assertEqual(
+            ai._extract_gemini_text(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {"text": "thinking {broken json", "thought": True},
+                                    {"text": '{"overall_summary": "ok"}'},
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ),
+            '{"overall_summary": "ok"}',
+        )
+        self.assertEqual(ai._extract_gemini_text({"candidates": [{"content": None}]}), "")
+
+    def test_failed_run_and_offline_preview_preserve_last_run_ts(self) -> None:
+        prev_ts = 1_700_000_000.0
+        saved = []
+
+        def fake_save(st):
+            saved.append(dict(st))
+
+        cfg = core.copy.deepcopy(core.DEFAULT_CONFIG)
+        with (
+            patch.object(ai, "try_acquire_mutex", return_value=123),
+            patch.object(ai, "release_handle"),
+            patch.object(ai, "is_url_protocol_registered", return_value=True),
+            patch.object(ai, "load_state", side_effect=lambda: {**core._empty_state(), "last_run_ts": prev_ts}),
+            patch.object(ai, "save_state", side_effect=fake_save),
+            patch.object(ai, "fetch_recent_emails", side_effect=RuntimeError("Outlook busy")),
+        ):
+            with self.assertRaises(RuntimeError):
+                ai.run_check(config=cfg, trigger="manual")
+        self.assertEqual(saved[-1]["last_run_ts"], prev_ts)
+
+        saved.clear()
+        with (
+            patch.object(ai, "try_acquire_mutex", return_value=123),
+            patch.object(ai, "release_handle"),
+            patch.object(ai, "is_url_protocol_registered", return_value=True),
+            patch.object(ai, "load_state", side_effect=lambda: {**core._empty_state(), "last_run_ts": prev_ts}),
+            patch.object(ai, "save_state", side_effect=fake_save),
+            patch.object(ai, "fetch_recent_emails", return_value=([], {"scanned_in_window": 0, "skipped_seen": 0})),
+        ):
+            ai.run_check(config=cfg, offline_preview=True, trigger="preview")
+        self.assertEqual(saved[-1]["last_run_ts"], prev_ts)
+
 
 if __name__ == "__main__":
     unittest.main()

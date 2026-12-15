@@ -15,13 +15,13 @@ import subprocess
 import sys
 import tempfile
 from typing import Any, Callable, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 import webbrowser
 
 import requests
 
 from . import APP_NAME, EXE_ASSET_NAME, GITHUB_REPO, __version__
-from .core import clean_subprocess_env, signal_running_tray_to_stop
+from .core import clean_subprocess_env, close_other_app_windows, signal_running_tray_to_stop
 
 logger = logging.getLogger(__name__)
 
@@ -198,17 +198,47 @@ def _parse_sha256_for_asset(text: str, asset_name: str = EXE_ASSET_NAME) -> str:
     )
 
 
+def _get_trusted_github(
+    url: str,
+    *,
+    stream: bool = False,
+    timeout: int = 15,
+    max_redirects: int = 5,
+) -> requests.Response:
+    """GET a trusted GitHub URL, validating every redirect target before following it."""
+    current = url
+    headers = {"User-Agent": f"AIMailChecker/{__version__}"}
+    for _ in range(max_redirects + 1):
+        _assert_trusted_github_url(current)
+        resp = requests.get(
+            current,
+            headers=headers,
+            stream=stream,
+            timeout=timeout,
+            allow_redirects=False,
+        )
+        status = getattr(resp, "status_code", 0)
+        resp_headers = getattr(resp, "headers", None) or {}
+        location = resp_headers.get("Location") or resp_headers.get("location")
+        if status in (301, 302, 303, 307, 308) and location:
+            next_url = urljoin(current, str(location))
+            try:
+                resp.close()
+            except Exception:
+                pass
+            _assert_trusted_github_url(next_url)
+            current = next_url
+            continue
+        if getattr(resp, "url", ""):
+            _assert_trusted_github_url(resp.url)
+        return resp
+    raise RuntimeError("Too many redirects while downloading update.")
+
+
 def _fetch_expected_sha256(sha256_url: str, asset_name: str = EXE_ASSET_NAME, timeout: int = 15) -> str:
     if not sha256_url:
         raise RuntimeError("Release is missing a SHA-256 checksum asset — update aborted.")
-    _assert_trusted_github_url(sha256_url)
-    resp = requests.get(
-        sha256_url,
-        headers={"User-Agent": f"AIMailChecker/{__version__}"},
-        timeout=timeout,
-    )
-    if getattr(resp, "url", ""):
-        _assert_trusted_github_url(resp.url)
+    resp = _get_trusted_github(sha256_url, stream=False, timeout=timeout)
     if resp.status_code != 200:
         raise RuntimeError(f"Failed to download SHA-256 checksum (HTTP {resp.status_code}) — update aborted.")
     return _parse_sha256_for_asset(resp.text, asset_name=asset_name)
@@ -220,16 +250,8 @@ def _download_binary(
     progress_cb: Optional[Callable[[int, int], None]] = None,
     timeout: int = 120,
 ) -> Tuple[str, int]:
-    _assert_trusted_github_url(url)
     hasher = hashlib.sha256()
-    with requests.get(
-        url,
-        headers={"User-Agent": f"AIMailChecker/{__version__}"},
-        stream=True,
-        timeout=timeout,
-    ) as resp:
-        if getattr(resp, "url", ""):
-            _assert_trusted_github_url(resp.url)
+    with _get_trusted_github(url, stream=True, timeout=timeout) as resp:
         if resp.status_code != 200:
             raise RuntimeError(f"Download failed (HTTP {resp.status_code})")
         total = int(resp.headers.get("Content-Length") or 0)
@@ -319,18 +341,26 @@ def _build_swap_vbs(staged_exe: Path, current_exe: Path, reopen_settings: bool =
         "  On Error GoTo 0\r\n"
         "  WScript.Sleep 500\r\n"
         "Next\r\n"
+        "On Error Resume Next\r\n"
+        'Set pEnv = sh.Environment("Process")\r\n'
+        'pEnv.Remove("_PYI_APPLICATION_HOME_DIR")\r\n'
+        'pEnv.Remove("_PYI_ARCHIVE_FILE")\r\n'
+        'pEnv.Remove("_PYI_PARENT_PROCESS_LEVEL")\r\n'
+        'pEnv.Remove("_PYI_SPLASH_IPC")\r\n'
+        'pEnv.Remove("_MEIPASS2")\r\n'
+        "On Error GoTo 0\r\n"
         "If swapped Then\r\n"
-        "  On Error Resume Next\r\n"
-        '  Set pEnv = sh.Environment("Process")\r\n'
-        '  pEnv.Remove("_PYI_APPLICATION_HOME_DIR")\r\n'
-        '  pEnv.Remove("_PYI_ARCHIVE_FILE")\r\n'
-        '  pEnv.Remove("_PYI_PARENT_PROCESS_LEVEL")\r\n'
-        '  pEnv.Remove("_PYI_SPLASH_IPC")\r\n'
-        '  pEnv.Remove("_MEIPASS2")\r\n'
-        "  On Error GoTo 0\r\n"
         '  sh.CurrentDirectory = fso.GetParentFolderName(dst)\r\n'
         '  sh.Run """" & dst & """ --just-updated", 0, False\r\n'
         f"{reopen_vbs}"
+        "Else\r\n"
+        "  On Error Resume Next\r\n"
+        "  If fso.FileExists(src) Then fso.DeleteFile src, True\r\n"
+        "  If fso.FileExists(dst) Then\r\n"
+        '    sh.CurrentDirectory = fso.GetParentFolderName(dst)\r\n'
+        '    sh.Run """" & dst & """", 0, False\r\n'
+        "  End If\r\n"
+        "  On Error GoTo 0\r\n"
         "End If\r\n"
         "On Error Resume Next\r\n"
         "fso.DeleteFile WScript.ScriptFullName, True\r\n"
@@ -349,6 +379,7 @@ def download_and_launch_update(
     """
     if not getattr(sys, "frozen", False):
         if info.release_url:
+            _assert_trusted_github_url(info.release_url)
             webbrowser.open(info.release_url)
         return (
             False,
@@ -359,6 +390,7 @@ def download_and_launch_update(
 
     if not info.download_url:
         if info.release_url:
+            _assert_trusted_github_url(info.release_url)
             webbrowser.open(info.release_url)
         return (
             False,
@@ -381,8 +413,9 @@ def download_and_launch_update(
             pass
         raise
 
-    # Stop background tray cleanly before swapping the executable
+    # Stop background tray and any other AIMailChecker windows cleanly before swapping the executable
     signal_running_tray_to_stop(wait_sec=0.8)
+    close_other_app_windows(wait_sec=0.4)
 
     # Use native Windows GUI host (wscript.exe + .vbs): zero console/Terminal flash,
     # rollback-safe swap (dst -> dst.old -> src -> dst), cleans PyInstaller 6 _PYI_* vars.

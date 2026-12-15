@@ -24,7 +24,15 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
+          pip install -r requirements.txt pyinstaller pytest
+
+      - name: Verify tag matches __version__ and run tests
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python -c "import os, src; tag = os.environ['TAG_NAME'].lstrip('v').strip(); assert src.__version__ == tag, f'Version mismatch: src.__version__={src.__version__!r} != tag={tag!r}'"
+          python -m pytest -v
 
       - name: Build portable AIMailChecker.exe
         run: |

@@ -77,6 +77,22 @@ class TestUpdaterSecurity(unittest.TestCase):
         self.assertIn("fso.MoveFile src, dst", vbs)
         self.assertIn("fso.MoveFile bak, dst", vbs)
         self.assertIn('_PYI_APPLICATION_HOME_DIR', vbs)
+        self.assertIn("Else\r\n", vbs)
+        self.assertIn("If fso.FileExists(src) Then fso.DeleteFile src, True", vbs)
+
+    def test_redirect_to_untrusted_host_blocked_before_following(self) -> None:
+        r302 = MagicMock(
+            status_code=302,
+            headers={"Location": "https://evil.example/AIMailChecker.exe.sha256"},
+            url="https://github.com/sanchshevchuk/AIMC/releases/download/v1.0.0/AIMailChecker.exe.sha256",
+        )
+        with patch("requests.get", return_value=r302) as mock_get:
+            with self.assertRaises(RuntimeError) as ctx:
+                updater._fetch_expected_sha256(
+                    "https://github.com/sanchshevchuk/AIMC/releases/download/v1.0.0/AIMailChecker.exe.sha256"
+                )
+        self.assertIn("untrusted", str(ctx.exception).lower())
+        self.assertEqual(mock_get.call_count, 1)
 
     def test_sha256_asset_selection_and_filename_parsing(self) -> None:
         h_other = "1" * 64
