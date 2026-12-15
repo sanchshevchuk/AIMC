@@ -15,7 +15,7 @@ import tempfile
 import time
 import winreg
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 import pythoncom
 import win32com.client
@@ -100,6 +100,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "schedule": {
         "check_on_outlook_start": True,
+        "launch_outlook_on_schedule": True,
         "outlook_start_delay_sec": 45,
         "times": ["09:00", "17:00"],
         "min_interval_minutes": 30,
@@ -734,6 +735,68 @@ def set_windows_autostart(enabled: bool, command_override: str = "") -> None:
                 winreg.DeleteValue(key, "AIMailChecker")
             except FileNotFoundError:
                 pass
+
+
+def find_due_schedule_slot(
+    times: Iterable[Any],
+    now: datetime.datetime,
+    last_scheduled_slots: Optional[Dict[str, str]] = None,
+    last_run_ts: float = 0.0,
+    catchup_minutes: int = 60,
+) -> Tuple[Optional[str], List[str]]:
+    """Return (due_slot, consumed_slots) for today's scheduled times, supporting sleep catch-up.
+
+    A slot ``HH:MM`` is due if:
+    - ``0 <= (now - slot_dt) <= catchup_minutes`` minutes,
+    - it has not already fired today (``last_scheduled_slots.get(slot) != today``), and
+    - no mail check has already completed at or after ``slot_dt`` (``last_run_ts < slot_dt.timestamp()``).
+
+    If multiple slots are overdue within the catch-up window, returns the latest slot along with
+    all overdue slots so the caller can mark them handled together without back-to-back runs.
+    """
+    today = now.strftime("%Y-%m-%d")
+    slots_done = last_scheduled_slots or {}
+    catchup_sec = max(60, int(catchup_minutes) * 60)
+    matching: List[Tuple[datetime.datetime, str]] = []
+    seen_slots: Set[str] = set()
+
+    for raw in times or ():
+        text = str(raw or "").strip()
+        if ":" not in text:
+            continue
+        parts = text.split(":", 1)
+        if len(parts) != 2:
+            continue
+        try:
+            hour = int(parts[0].strip())
+            minute = int(parts[1].strip())
+        except ValueError:
+            continue
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            continue
+
+        slot_str = f"{hour:02d}:{minute:02d}"
+        if slot_str in seen_slots:
+            continue
+        seen_slots.add(slot_str)
+
+        if slots_done.get(slot_str) == today or slots_done.get(text) == today:
+            continue
+
+        slot_dt = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        elapsed = (now - slot_dt).total_seconds()
+        if elapsed < 0 or elapsed > catchup_sec:
+            continue
+
+        if last_run_ts and float(last_run_ts) >= slot_dt.timestamp():
+            continue
+
+        matching.append((slot_dt, slot_str))
+
+    if not matching:
+        return None, []
+    matching.sort(key=lambda item: item[0])
+    return matching[-1][1], [slot for _, slot in matching]
 
 
 def sync_installed_version_meta() -> None:

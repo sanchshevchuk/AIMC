@@ -6,8 +6,11 @@ import html
 import logging
 import os
 import re
+import subprocess
+import winreg
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pythoncom
@@ -175,6 +178,90 @@ def is_outlook_running() -> bool:
         return False
     finally:
         kernel32.CloseHandle(snap)
+
+
+def find_outlook_exe() -> Optional[str]:
+    """Locate Classic Microsoft Outlook (OUTLOOK.EXE) via Windows App Paths registry or standard Office paths."""
+    app_paths_key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\OUTLOOK.EXE"
+    wow_flags = (0, getattr(winreg, "KEY_WOW64_64KEY", 0), getattr(winreg, "KEY_WOW64_32KEY", 0))
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for flag in wow_flags:
+            try:
+                with winreg.OpenKey(hive, app_paths_key, 0, winreg.KEY_READ | flag) as key:
+                    for val_name in ("", "Path"):
+                        try:
+                            raw, _ = winreg.QueryValueEx(key, val_name)
+                        except OSError:
+                            continue
+                        candidate = str(raw or "").strip().strip('"')
+                        if not candidate:
+                            continue
+                        p = Path(candidate)
+                        if p.is_dir():
+                            p = p / "OUTLOOK.EXE"
+                        if p.is_file():
+                            return str(p)
+            except OSError:
+                continue
+
+    prog_dirs = [
+        os.environ.get("ProgramFiles", r"C:\Program Files"),
+        os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+    ]
+    rel_paths = (
+        r"Microsoft Office\root\Office16\OUTLOOK.EXE",
+        r"Microsoft Office\Office16\OUTLOOK.EXE",
+        r"Microsoft Office\root\Office15\OUTLOOK.EXE",
+        r"Microsoft Office\Office15\OUTLOOK.EXE",
+        r"Microsoft Office\Office14\OUTLOOK.EXE",
+    )
+    for base in prog_dirs:
+        if not base:
+            continue
+        for rel in rel_paths:
+            p = Path(base) / rel
+            if p.is_file():
+                return str(p)
+    return None
+
+
+def launch_outlook_minimized() -> bool:
+    """Silently launch Classic Outlook minimized without stealing window focus (SW_SHOWMINNOACTIVE)."""
+    if is_outlook_running():
+        return True
+
+    sw_showminnoactive = 7
+    exe = find_outlook_exe()
+    if exe:
+        try:
+            from .core import clean_subprocess_env
+
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = sw_showminnoactive
+            subprocess.Popen(
+                [exe, "/recycle"],
+                startupinfo=si,
+                env=clean_subprocess_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+            logger.info("Silently launched Classic Outlook minimized: %s", exe)
+            return True
+        except Exception as exc:
+            logger.warning("Failed to launch Outlook via Popen (%s): %s", exe, exc)
+
+    try:
+        res = int(ctypes.windll.shell32.ShellExecuteW(None, "open", "outlook.exe", "/recycle", None, sw_showminnoactive))
+        if res > 32:
+            logger.info("Silently launched Classic Outlook minimized via ShellExecuteW")
+            return True
+        logger.warning("ShellExecuteW(outlook.exe) returned code %d", res)
+    except Exception as exc:
+        logger.warning("ShellExecuteW(outlook.exe) failed: %s", exc)
+    return False
 
 
 def _com_local_dt(dt_val: Any) -> Optional[datetime.datetime]:

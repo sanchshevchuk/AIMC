@@ -29,6 +29,7 @@ from .core import (
     STOP_EVENT_NAME,
     apply_trust_aimail_protocol,
     clean_subprocess_env,
+    find_due_schedule_slot,
     get_app_dir,
     get_asset_path,
     get_config_path,
@@ -53,6 +54,7 @@ from .ui_i18n import detect_windows_lang, tr
 from .outlook import (
     get_unread_digest_status,
     is_outlook_running,
+    launch_outlook_minimized,
     list_stores,
     open_digest_folder_in_outlook,
 )
@@ -2030,6 +2032,24 @@ class SettingsWindow:
             values=["09:00, 17:00", "09:00, 13:00, 17:00", "09:00", ""],
         ).grid(row=1, column=1, sticky="ew", pady=6, padx=(12, 0))
 
+        self.launch_outlook_var = tk.BooleanVar(value=bool(sc.get("launch_outlook_on_schedule", True)))
+        ttk.Checkbutton(
+            b1,
+            text=self._t("chk_launch_outlook"),
+            variable=self.launch_outlook_var,
+            style="Card.TCheckbutton",
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        tk.Label(
+            b1,
+            text=self._t("sc_launch_outlook_hint"),
+            font=(UI_FONT, 8),
+            bg=BG_CARD,
+            fg=INK_MUTED,
+            anchor="w",
+            wraplength=self._s(540),
+            justify="left",
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(2, 0), padx=(22, 0))
+
         c2, b2 = _make_card(f, title=self._t("sc_card_win"), pad=(16, 14))
         c2.pack(fill="x", pady=(0, 12))
 
@@ -2251,6 +2271,7 @@ class SettingsWindow:
 
         sc = cfg.setdefault("schedule", {})
         sc["check_on_outlook_start"] = bool(self.on_start_var.get())
+        sc["launch_outlook_on_schedule"] = bool(self.launch_outlook_var.get())
         sc["outlook_start_delay_sec"] = max(5, int(self.delay_var.get().strip() or "45"))
         sc["times"] = [x.strip() for x in self.times_var.get().split(",") if x.strip()]
         sc["min_interval_minutes"] = max(1, int(self.min_interval_var.get().strip() or "30"))
@@ -2979,6 +3000,7 @@ class SetupWizardWindow:
 
         sc_cfg = self.cfg.get("schedule", {})
         self._on_start: bool = bool(sc_cfg.get("check_on_outlook_start", True))
+        self._launch_outlook_on_schedule: bool = bool(sc_cfg.get("launch_outlook_on_schedule", True))
         self._times_str: str = ", ".join(sc_cfg.get("times") or ["09:00", "17:00"])
         self._autostart: bool = bool(sc_cfg.get("autostart_windows", True))
         self._already_trusted: bool = is_aimail_protocol_trusted()
@@ -4093,7 +4115,15 @@ class SetupWizardWindow:
             values=["09:00, 17:00", "09:00, 13:00, 17:00", "09:00", ""],
         ).grid(row=1, column=1, sticky="ew", pady=5, padx=(12, 0))
 
-        tk.Frame(b2, bg="#EDF2F7", height=1).grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 8))
+        self._wiz_launch_ol_var = tk.BooleanVar(value=self._launch_outlook_on_schedule)
+        ttk.Checkbutton(
+            b2,
+            text=self._t("chk_launch_outlook"),
+            variable=self._wiz_launch_ol_var,
+            style="Card.TCheckbutton",
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+        tk.Frame(b2, bg="#EDF2F7", height=1).grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 8))
 
         self._wiz_autostart_var = tk.BooleanVar(value=self._autostart)
         ttk.Checkbutton(
@@ -4101,7 +4131,7 @@ class SetupWizardWindow:
             text=self._t("chk_autostart"),
             variable=self._wiz_autostart_var,
             style="Card.TCheckbutton",
-        ).grid(row=3, column=0, columnspan=2, sticky="w")
+        ).grid(row=4, column=0, columnspan=2, sticky="w")
         tk.Label(
             b2,
             text=self._t("wiz_s5_autostart_simple"),
@@ -4111,7 +4141,7 @@ class SetupWizardWindow:
             anchor="w",
             justify="left",
             wraplength=self._s(560),
-        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(2, 0), padx=(22, 0))
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(2, 0), padx=(22, 0))
 
     # -----------------------------------------------------------------------
     # Step 6: Summary & First Check
@@ -4312,6 +4342,8 @@ class SetupWizardWindow:
                 self._trust_protocol = bool(self._wiz_trust_var.get())
             if hasattr(self, "_wiz_on_start_var"):
                 self._on_start = bool(self._wiz_on_start_var.get())
+            if hasattr(self, "_wiz_launch_ol_var"):
+                self._launch_outlook_on_schedule = bool(self._wiz_launch_ol_var.get())
             if hasattr(self, "_wiz_times_var"):
                 self._times_str = self._wiz_times_var.get().strip()
             if hasattr(self, "_wiz_autostart_var"):
@@ -4384,6 +4416,7 @@ class SetupWizardWindow:
 
         sc = cfg.setdefault("schedule", {})
         sc["check_on_outlook_start"] = bool(self._on_start)
+        sc["launch_outlook_on_schedule"] = bool(self._launch_outlook_on_schedule)
         sc["times"] = [x.strip() for x in self._times_str.split(",") if x.strip()]
         sc["autostart_windows"] = bool(self._autostart)
         return cfg
@@ -4742,26 +4775,63 @@ class TrayMonitor:
         last_ts = float(load_state().get("last_run_ts", 0.0) or 0.0)
         return (time.time() - last_ts) >= min_mins * 60
 
-    def _check_schedule_slots(self, sc: dict) -> None:
+    def _check_schedule_slots(self, sc: dict, running_now: bool) -> Optional[str]:
+        """Evaluate scheduled times (with 60-min sleep catch-up).
+
+        When Outlook is running, triggers the check immediately and returns None.
+        When Outlook is closed and ``launch_outlook_on_schedule`` is enabled, silently launches
+        Outlook minimized and returns the due slot string so the loop waits for sync before checking.
+        """
         times = sc.get("times") or []
         if not times:
-            return
+            return None
         now = datetime.datetime.now()
-        today, now_hhmm = now.strftime("%Y-%m-%d"), now.strftime("%H:%M")
+        today = now.strftime("%Y-%m-%d")
         state = load_state()
         slots = state.get("last_scheduled_slots") or {}
-        for slot in (str(t).strip() for t in times):
-            if len(slot) == 5 and ":" in slot and now_hhmm == slot and slots.get(slot) != today:
-                slots[slot] = today
-                state["last_scheduled_slots"] = slots
-                save_state(state)
-                if self._min_interval_ok(sc):
-                    self.trigger_check(f"schedule_{slot}", ignore_seen=False, skip_if_empty=True)
-                break
+        last_run_ts = float(state.get("last_run_ts", 0.0) or 0.0)
+        due_slot, consumed = find_due_schedule_slot(
+            times,
+            now,
+            slots,
+            last_run_ts=last_run_ts,
+            catchup_minutes=60,
+        )
+        if not due_slot:
+            return None
+
+        if not running_now and not sc.get("launch_outlook_on_schedule", True):
+            return None
+
+        for s in consumed:
+            slots[s] = today
+        state["last_scheduled_slots"] = slots
+        save_state(state)
+
+        if not self._min_interval_ok(sc):
+            logger.info("Scheduled check %s skipped due to min_interval_minutes", due_slot)
+            return None
+
+        if running_now:
+            self.trigger_check(f"schedule_{due_slot}", ignore_seen=False, skip_if_empty=True)
+            return None
+
+        logger.info("Scheduled check %s: Outlook is closed; silently launching Outlook minimized", due_slot)
+        if launch_outlook_minimized():
+            self._set_state("idle", f"{APP_NAME} — {self._t('tray_sched_launching', slot=due_slot)}")
+            self._notify(APP_NAME, self._t("tray_sched_launching", slot=due_slot))
+            return due_slot
+
+        logger.warning("Scheduled check %s: failed to launch Outlook automatically", due_slot)
+        self._notify(APP_NAME, self._t("tray_sched_launch_failed", slot=due_slot))
+        return None
 
     def _background_loop(self) -> None:
         pending_start_at: Optional[float] = None
         pending_bypass_interval = False
+        pending_reason: str = "outlook_start"
+        pending_launch_slot: Optional[str] = None
+        pending_launch_deadline: Optional[float] = None
         while not self._stop_event.is_set():
             if self._stop_win_event and ctypes.windll.kernel32.WaitForSingleObject(self._stop_win_event, 0) == 0:
                 self._stop_event.set()
@@ -4779,6 +4849,8 @@ class TrayMonitor:
                     self._outlook_was_running = running_now
                     pending_start_at = None
                     pending_bypass_interval = False
+                    pending_launch_slot = None
+                    pending_launch_deadline = None
                     self._stop_event.wait(5.0)
                     continue
 
@@ -4790,17 +4862,40 @@ class TrayMonitor:
                             delay = max(5, int(sc.get("outlook_start_delay_sec", 45)))
                             pending_start_at = time.time() + delay
                             pending_bypass_interval = False
+                            pending_reason = "outlook_start"
                             logger.info("Outlook already running at tray startup; scheduling check in %ds", delay)
                             self._set_state("idle", f"{APP_NAME} — перевірка через {delay} сек...")
                             self._notify(APP_NAME, f"Outlook активний — автоперевірка пошти через {delay} сек.")
 
-                if running_now and not self._outlook_was_running:
+                # Complete silent-launch handoff once OUTLOOK.EXE appears
+                if pending_launch_slot is not None:
+                    if running_now:
+                        delay = max(5, int(sc.get("outlook_start_delay_sec", 45)))
+                        pending_start_at = time.time() + delay
+                        pending_bypass_interval = True
+                        pending_reason = f"schedule_{pending_launch_slot}"
+                        logger.info(
+                            "Scheduled %s: Outlook started; waiting %ds for mail sync before check",
+                            pending_launch_slot,
+                            delay,
+                        )
+                        self._set_state("idle", f"{APP_NAME} — {self._t('tray_sched_waiting_sync', slot=pending_launch_slot, sec=delay)}")
+                        pending_launch_slot = None
+                        pending_launch_deadline = None
+                    elif pending_launch_deadline is not None and time.time() >= pending_launch_deadline:
+                        logger.warning("Scheduled %s: Outlook did not appear within 90s", pending_launch_slot)
+                        self._notify(APP_NAME, self._t("tray_sched_launch_failed", slot=pending_launch_slot))
+                        pending_launch_slot = None
+                        pending_launch_deadline = None
+                        self._set_state("idle", f"{APP_NAME} — очікує Outlook")
+                elif running_now and not self._outlook_was_running:
                     if sc.get("check_on_outlook_start", True):
                         can_run = (not self._session_checked_once) or self._min_interval_ok(sc)
                         if can_run:
                             delay = max(5, int(sc.get("outlook_start_delay_sec", 45)))
                             pending_start_at = time.time() + delay
                             pending_bypass_interval = not self._session_checked_once
+                            pending_reason = "outlook_start"
                             logger.info("Outlook started; scheduling check in %ds", delay)
                             self._set_state("idle", f"{APP_NAME} — Outlook запущено, перевірка через {delay} сек...")
                             self._notify(APP_NAME, f"Outlook запущено — автоперевірка пошти через {delay} сек.")
@@ -4814,17 +4909,25 @@ class TrayMonitor:
                 elif not running_now:
                     pending_start_at = None
                     pending_bypass_interval = False
+                    pending_reason = "outlook_start"
                 self._outlook_was_running = running_now
 
                 if pending_start_at is not None and time.time() >= pending_start_at:
                     bypass = pending_bypass_interval
+                    reason = pending_reason or "outlook_start"
                     pending_start_at = None
                     pending_bypass_interval = False
+                    pending_reason = "outlook_start"
                     if running_now and (bypass or self._min_interval_ok(sc)):
-                        self.trigger_check("outlook_start", ignore_seen=False, skip_if_empty=True)
+                        self.trigger_check(reason, ignore_seen=False, skip_if_empty=True)
+
+                if pending_start_at is None and pending_launch_slot is None and not self._check_lock.locked():
+                    launched_slot = self._check_schedule_slots(sc, running_now)
+                    if launched_slot is not None:
+                        pending_launch_slot = launched_slot
+                        pending_launch_deadline = time.time() + 90.0
 
                 if running_now:
-                    self._check_schedule_slots(sc)
                     # Refresh unread/urgent badge every 25s when idle
                     if (
                         not self._check_lock.locked()
@@ -4834,7 +4937,7 @@ class TrayMonitor:
                     ):
                         self._last_unread_poll = time.time()
                         self._refresh_unread_indicator()
-                else:
+                elif pending_launch_slot is None:
                     if self._current_state not in ("idle", "busy", "error"):
                         self._set_state("idle", f"{APP_NAME} — очікує Outlook")
             except Exception as exc:

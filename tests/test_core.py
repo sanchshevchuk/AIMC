@@ -251,6 +251,120 @@ class TestCoreStorageAndSecurity(unittest.TestCase):
                 self.assertEqual(saved_disk["providers"]["gemini"]["api_key"], "dpapi:QUJDREVGRw==")
                 self.assertNotIn("_dpapi_preserved", saved_disk["providers"]["gemini"])
 
+    def test_find_due_schedule_slot_exact_catchup_and_dedup(self) -> None:
+        import datetime
+
+        times = ["09:00", "13:00", "17:00", "bad", "25:99"]
+        yesterday_ts = datetime.datetime(2026, 12, 14, 19, 26).timestamp()
+
+        # 1. Exact minute match
+        slot, consumed = core.find_due_schedule_slot(
+            times, datetime.datetime(2026, 12, 15, 9, 0, 12), {}, last_run_ts=yesterday_ts
+        )
+        self.assertEqual(slot, "09:00")
+        self.assertEqual(consumed, ["09:00"])
+
+        # 2. Catch-up within 60 minutes after PC sleep
+        slot, consumed = core.find_due_schedule_slot(
+            times, datetime.datetime(2026, 12, 15, 9, 38, 0), {}, last_run_ts=yesterday_ts
+        )
+        self.assertEqual(slot, "09:00")
+        self.assertEqual(consumed, ["09:00"])
+
+        # 3. Outside 60-minute catch-up window -> do not fire stale morning slot at 10:30
+        slot, consumed = core.find_due_schedule_slot(
+            times, datetime.datetime(2026, 12, 15, 10, 30, 0), {}, last_run_ts=yesterday_ts
+        )
+        self.assertIsNone(slot)
+        self.assertEqual(consumed, [])
+
+        # 4. Already fired today -> skipped
+        slot, _ = core.find_due_schedule_slot(
+            times,
+            datetime.datetime(2026, 12, 15, 9, 10, 0),
+            {"09:00": "2026-12-15"},
+            last_run_ts=yesterday_ts,
+        )
+        self.assertIsNone(slot)
+
+        # 5. Already checked at 09:10 (e.g. Outlook start) -> 09:00 slot already satisfied
+        post_slot_ts = datetime.datetime(2026, 12, 15, 9, 10, 19).timestamp()
+        slot, _ = core.find_due_schedule_slot(
+            times, datetime.datetime(2026, 12, 15, 9, 45, 0), {}, last_run_ts=post_slot_ts
+        )
+        self.assertIsNone(slot)
+
+        # 6. Multiple overdue slots within catch-up window -> pick latest and consume all
+        slot, consumed = core.find_due_schedule_slot(
+            ["09:00", "09:30"], datetime.datetime(2026, 12, 15, 9, 40, 0), {}, last_run_ts=yesterday_ts
+        )
+        self.assertEqual(slot, "09:30")
+        self.assertEqual(consumed, ["09:00", "09:30"])
+
+    def test_tray_schedule_silent_outlook_launch(self) -> None:
+        import datetime
+        from src import outlook, ui
+
+        # launch_outlook_minimized uses SW_SHOWMINNOACTIVE (7) with /recycle when Outlook is closed
+        popen_calls = []
+
+        def fake_popen(cmd, **kw):
+            popen_calls.append((cmd, kw))
+            return None
+
+        with (
+            patch.object(outlook, "is_outlook_running", return_value=False),
+            patch.object(outlook, "find_outlook_exe", return_value=r"C:\Fake\OUTLOOK.EXE"),
+            patch.object(outlook.subprocess, "Popen", side_effect=fake_popen),
+        ):
+            self.assertTrue(outlook.launch_outlook_minimized())
+        self.assertEqual(len(popen_calls), 1)
+        self.assertEqual(popen_calls[0][0], [r"C:\Fake\OUTLOOK.EXE", "/recycle"])
+        self.assertEqual(popen_calls[0][1]["startupinfo"].wShowWindow, 7)
+
+        # TrayMonitor._check_schedule_slots launches Outlook when closed & enabled
+        saved_states = []
+        triggered = []
+        mon = ui.TrayMonitor()
+        fixed_now = datetime.datetime(2026, 12, 15, 9, 5, 0)
+        sc = {"times": ["09:00"], "launch_outlook_on_schedule": True, "min_interval_minutes": 30}
+
+        class _FakeDT(datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now
+
+        with (
+            patch.object(ui.datetime, "datetime", _FakeDT),
+            patch.object(ui, "load_state", side_effect=lambda: {"last_run_ts": 0.0, "last_scheduled_slots": {}}),
+            patch.object(ui, "save_state", side_effect=saved_states.append),
+            patch.object(ui, "launch_outlook_minimized", return_value=True) as mock_launch,
+            patch.object(mon, "trigger_check", side_effect=lambda *a, **k: triggered.append(a)),
+            patch.object(mon, "_notify"),
+            patch.object(mon, "_set_state"),
+        ):
+            # Closed + enabled -> silently launches Outlook and defers check
+            res_slot = mon._check_schedule_slots(sc, running_now=False)
+            self.assertEqual(res_slot, "09:00")
+            self.assertEqual(mock_launch.call_count, 1)
+            self.assertEqual(triggered, [])
+            self.assertEqual(saved_states[-1]["last_scheduled_slots"]["09:00"], "2026-12-15")
+
+            # Closed + disabled -> does NOT launch Outlook or mark slot done
+            sc_off = {"times": ["09:00"], "launch_outlook_on_schedule": False, "min_interval_minutes": 30}
+            saved_before = len(saved_states)
+            res_off = mon._check_schedule_slots(sc_off, running_now=False)
+            self.assertIsNone(res_off)
+            self.assertEqual(mock_launch.call_count, 1)
+            self.assertEqual(len(saved_states), saved_before)
+
+            # Running -> triggers check immediately without launching Outlook
+            res_open = mon._check_schedule_slots(sc, running_now=True)
+            self.assertIsNone(res_open)
+            self.assertEqual(mock_launch.call_count, 1)
+            self.assertEqual(len(triggered), 1)
+            self.assertEqual(triggered[0][0], "schedule_09:00")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,6 +5,18 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.7.9] — 2026-12-15
+
+### Added & Improved
+- **Silent Minimized Outlook Launch on Scheduled Checks (`src/outlook.py`, `src/ui.py`, `src/core.py`):**
+  - Added `find_outlook_exe()` (Windows `App Paths` registry + standard Office installation fallback) and `launch_outlook_minimized()` using `/recycle` and `SW_SHOWMINNOACTIVE` so scheduled morning/afternoon checks still run when Classic Outlook is closed without stealing focus.
+  - Added `schedule.launch_outlook_on_schedule` (enabled by default) with a dedicated toggle in both the Schedule tab and Setup Wizard Step 5, localized across all 10 languages (`src/ui_i18n.py`).
+  - Coordinated silent-launch handoff in `TrayMonitor._background_loop()` so `OUTLOOK.EXE` completes mail sync (`outlook_start_delay_sec`) and executes under the scheduled trigger (`Розклад HH:MM`) without duplicating an `outlook_start` check.
+- **60-Minute Sleep Catch-Up for Scheduled Slots (`src/core.py`):**
+  - Added `find_due_schedule_slot()` so scheduled checks missed while the PC was asleep still run within 60 minutes of waking up, while automatically skipping slots already satisfied by a later run (`last_run_ts >= slot_dt`).
+
+---
+
 ## [0.7.8] — 2026-12-14
 
 ### Fixed
