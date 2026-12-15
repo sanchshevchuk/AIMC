@@ -79,6 +79,8 @@ python -m venv .venv
 .\.venv\Scripts\python main.py --wizard
 ```
 
+Optional: run `.\.venv\Scripts\python main.py --install` to also register Start Menu shortcuts and Windows Apps & Features, or `.\.venv\Scripts\pythonw run_tray.pyw` to launch the tray monitor manually.
+
 To build a standalone `.exe` locally:
 
 ```powershell

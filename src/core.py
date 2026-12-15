@@ -1146,9 +1146,6 @@ def install_per_user(
             src_ico = get_asset_path(icon_name)
             if src_ico.exists():
                 shutil.copy2(src_ico, assets_dst / icon_name)
-        src_reg = src_exe.parent / "trust_aimail_protocol.reg"
-        if src_reg.exists():
-            shutil.copy2(src_reg, install_dir / "trust_aimail_protocol.reg")
     else:
         install_dir = get_app_dir()
 
