@@ -5,6 +5,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.8.4] — 2026-12-15
+
+### Improved
+- **High-Contrast Sidebar Update Button (`src/ui.py`, `src/ui_i18n.py`):**
+  - Replaced the subtle pale-blue Home update banner with an unmistakable emerald (`#059669`) sidebar CTA button (`↑ Update to vX.Y.Z`, localized across all 10 languages) right in place of "Check for updates", visible across all 5 tabs with live download progress (`0%…100%`) and a compact "What's new ↗" link underneath.
+
+---
+
 ## [0.8.3] — 2026-12-15
 
 ### Improved

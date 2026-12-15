@@ -1,5 +1,5 @@
 APP_NAME = "AI Mail Checker"
-__version__ = "0.8.3"
+__version__ = "0.8.4"
 AUTHOR_NAME = "Oleksandr Shevchuk"
 GITHUB_REPO = "sanchshevchuk/AIMC"
 FEEDBACK_EMAIL = "oleksandr@shevchuk.vn.ua"

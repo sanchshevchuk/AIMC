@@ -337,6 +337,17 @@ class _FlatButton(tk.Frame):
             "disabled_border": BORDER,
             "bold": False,
         },
+        "update": {
+            "bg": "#059669",
+            "hover": "#047857",
+            "active": "#065F46",
+            "fg": "#FFFFFF",
+            "border": "#047857",
+            "disabled_bg": "#6EE7B7",
+            "disabled_fg": "#FFFFFF",
+            "disabled_border": "#34D399",
+            "bold": True,
+        },
     }
 
     def __init__(
@@ -351,6 +362,8 @@ class _FlatButton(tk.Frame):
         bold: Optional[bool] = None,
     ) -> None:
         self._palette = self._THEMES.get(variant, self._THEMES["secondary"])
+        self._font_size = font_size
+        self._bold_override = bold
         self._enabled = True
         super().__init__(parent, bg=self._palette["border"], padx=1, pady=1, bd=0, highlightthickness=0)
 
@@ -393,6 +406,22 @@ class _FlatButton(tk.Frame):
         else:
             super().configure(bg=self._palette["disabled_border"])
             self._btn.configure(state="disabled", bg=self._palette["disabled_bg"], cursor="arrow")
+
+    def set_variant(self, variant: str, text: Optional[str] = None) -> None:
+        self._palette = self._THEMES.get(variant, self._THEMES["secondary"])
+        is_bold = self._palette["bold"] if self._bold_override is None else self._bold_override
+        weight = "bold" if is_bold else "normal"
+        btn_kw: Dict[str, Any] = {
+            "font": (UI_FONT, self._font_size, weight),
+            "fg": self._palette["fg"],
+            "activebackground": self._palette["active"],
+            "activeforeground": self._palette["fg"],
+            "disabledforeground": self._palette["disabled_fg"],
+        }
+        if text is not None:
+            btn_kw["text"] = text
+        self._btn.configure(**btn_kw)
+        self.set_state("normal" if self._enabled else "disabled")
 
     def configure(self, cnf: Optional[Dict[str, Any]] = None, **kw: Any) -> Any:
         state = kw.pop("state", None)
@@ -1033,13 +1062,29 @@ class SettingsWindow:
         self.btn_check_update = _FlatButton(
             sb_footer,
             text=self._t("btn_check_updates"),
-            command=lambda: self._check_updates_async(silent=False),
+            command=self._on_sidebar_update_clicked,
             variant="subtle",
             padx=8,
-            pady=4,
+            pady=5,
             font_size=8,
         )
         self.btn_check_update.pack(fill="x", pady=(0, 5))
+        self.update_notes_lbl = tk.Label(
+            sb_footer,
+            text=f"{self._t('btn_whats_new')} ↗",
+            font=(UI_FONT, 8),
+            bg=BG_SIDEBAR,
+            fg=BRAND_ACCENT,
+            anchor="center",
+            cursor="hand2",
+        )
+        self.update_notes_lbl.bind("<Button-1>", lambda _e: self._open_release_notes())
+        self.update_notes_lbl.bind(
+            "<Enter>", lambda _e: self.update_notes_lbl.configure(font=(UI_FONT, 8, "underline"))
+        )
+        self.update_notes_lbl.bind(
+            "<Leave>", lambda _e: self.update_notes_lbl.configure(font=(UI_FONT, 8))
+        )
         self.btn_feedback = _FlatButton(
             sb_footer,
             text=self._t("btn_feedback"),
@@ -1169,52 +1214,6 @@ class SettingsWindow:
             self._t("home_title"),
             self._t("home_sub"),
         ).pack(fill="x", pady=(0, 10))
-
-        # Hidden update banner (shown dynamically when a newer GitHub Release exists)
-        self.update_banner = tk.Frame(f, bg=BRAND_ACCENT, padx=1, pady=1)
-        ub_inner = tk.Frame(self.update_banner, bg="#EFF6FF", padx=12, pady=8)
-        ub_inner.pack(fill="both", expand=True)
-        ub_left = tk.Frame(ub_inner, bg="#EFF6FF")
-        ub_left.pack(side="left", fill="x", expand=True)
-        self.update_title_var = tk.StringVar()
-        tk.Label(
-            ub_left,
-            textvariable=self.update_title_var,
-            font=(UI_FONT, 9, "bold"),
-            bg="#EFF6FF",
-            fg=BRAND_NAVY,
-            anchor="w",
-        ).pack(anchor="w")
-        self.update_sub_var = tk.StringVar(value=self._t("upd_sub"))
-        tk.Label(
-            ub_left,
-            textvariable=self.update_sub_var,
-            font=(UI_FONT, 8),
-            bg="#EFF6FF",
-            fg=INK_BODY,
-            anchor="w",
-        ).pack(anchor="w")
-        ub_right = tk.Frame(ub_inner, bg="#EFF6FF")
-        ub_right.pack(side="right", padx=(10, 0))
-        self.btn_install_update = _FlatButton(
-            ub_right,
-            text=self._t("btn_upd_now"),
-            command=self._install_update_async,
-            variant="primary",
-            padx=12,
-            pady=5,
-            font_size=8,
-        )
-        self.btn_install_update.pack(side="left", padx=(0, 6))
-        _FlatButton(
-            ub_right,
-            text=self._t("btn_whats_new"),
-            command=self._open_release_notes,
-            variant="secondary",
-            padx=10,
-            pady=5,
-            font_size=8,
-        ).pack(side="left")
 
         # Hidden setup prompt banner (shown only when AI is not configured yet)
         self.setup_banner = tk.Frame(f, bg=BRAND_ACCENT, padx=1, pady=1)
@@ -2436,17 +2435,21 @@ class SettingsWindow:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _on_sidebar_update_clicked(self) -> None:
+        if self._available_update is not None and self._available_update.has_update:
+            self._install_update_async()
+        else:
+            self._check_updates_async(silent=False)
+
     def _open_release_notes(self) -> None:
         if self._available_update and self._available_update.release_url:
             webbrowser.open(self._available_update.release_url)
 
     def _show_update_banner(self, info: UpdateInfo) -> None:
         self._available_update = info
-        self.update_title_var.set(
-            self._t("upd_title", latest=info.latest_version, current=info.current_version)
-        )
-        if not self.update_banner.winfo_ismapped():
-            self.update_banner.pack(fill="x", pady=(0, 9), before=self._home_act_card)
+        self.btn_check_update.set_variant("update", text=self._t("btn_upd_to", v=info.latest_version))
+        if not self.update_notes_lbl.winfo_ismapped():
+            self.update_notes_lbl.pack(fill="x", pady=(0, 6), before=self.btn_feedback)
 
     def _check_updates_async(self, silent: bool = False) -> None:
         if not silent:
@@ -2476,7 +2479,6 @@ class SettingsWindow:
             self._show_update_banner(info)
             if not silent:
                 self._set_status(self._t("upd_found_status", v=info.latest_version), kind="ok")
-                self._select_page("home")
         elif not silent:
             self._set_status(self._t("upd_latest_status", v=__version__), kind="ok")
             messagebox.showinfo(APP_NAME, self._t("upd_latest_box", app=APP_NAME, v=__version__))
@@ -2485,7 +2487,7 @@ class SettingsWindow:
         info = self._available_update
         if not info:
             return
-        self.btn_install_update.configure(state="disabled", text="0%")
+        self.btn_check_update.configure(state="disabled", text="0%")
         self._set_status(self._t("upd_downloading", v=info.latest_version), kind="busy")
         self.progress.pack(side="left", padx=(12, 0))
         self.progress.start(12)
@@ -2493,7 +2495,7 @@ class SettingsWindow:
         def on_progress(done: int, total: int) -> None:
             if total > 0:
                 pct = min(100, int(done * 100 / total))
-                self._safe_ui(lambda p=pct: self.btn_install_update.configure(text=f"{p}%"))
+                self._safe_ui(lambda p=pct: self.btn_check_update.configure(text=f"{p}%"))
 
         def worker() -> None:
             try:
@@ -2507,8 +2509,13 @@ class SettingsWindow:
     def _on_update_installed(self, will_restart: bool, msg: str, err: Optional[str]) -> None:
         self.progress.stop()
         self.progress.pack_forget()
+        upd_lbl = (
+            self._t("btn_upd_to", v=self._available_update.latest_version)
+            if self._available_update and self._available_update.has_update
+            else self._t("btn_check_updates")
+        )
         if err:
-            self.btn_install_update.configure(state="normal", text=self._t("btn_upd_now"))
+            self.btn_check_update.configure(state="normal", text=upd_lbl)
             self._set_status(self._t("upd_fail_status"), kind="error")
             messagebox.showerror(APP_NAME, self._t("upd_fail_box", err=err))
             return
@@ -2522,7 +2529,7 @@ class SettingsWindow:
 
             self.root.after(150, _finish_exit)
         else:
-            self.btn_install_update.configure(state="normal", text=self._t("btn_upd_now"))
+            self.btn_check_update.configure(state="normal", text=upd_lbl)
             self._set_status(self._t("status_ready"), kind="ok")
             messagebox.showinfo(APP_NAME, msg)
 
