@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -609,15 +610,24 @@ class _ScrollablePage(tk.Frame):
 # ---------------------------------------------------------------------------
 
 class SettingsWindow:
-    def __init__(self) -> None:
-        _enable_dpi_awareness()
-        try:
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AIMailChecker.App")
-        except Exception:
-            pass
+    def __init__(
+        self,
+        master: Optional[tk.Misc] = None,
+        on_close: Optional[Callable[[], None]] = None,
+        on_app_exit: Optional[Callable[[], None]] = None,
+    ) -> None:
+        self._standalone = master is None
+        self._on_close_cb = on_close
+        self._on_app_exit_cb = on_app_exit
+        if self._standalone:
+            _enable_dpi_awareness()
+            try:
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AIMailChecker.App")
+            except Exception:
+                pass
 
         self.cfg: Dict[str, Any] = load_config()
-        self.root = tk.Tk()
+        self.root: tk.Misc = tk.Tk() if self._standalone else tk.Toplevel(master)
         self.root.title(MAIN_WINDOW_TITLE)
         self.root.configure(bg=BG_CANVAS)
 
@@ -627,7 +637,10 @@ class SettingsWindow:
         ico_path = get_asset_path("app.ico")
         if ico_path.exists():
             try:
-                self.root.iconbitmap(default=str(ico_path))
+                if self._standalone:
+                    self.root.iconbitmap(default=str(ico_path))
+                else:
+                    self.root.iconbitmap(str(ico_path))
             except Exception:
                 pass
         logo_path = get_asset_path("logo.png")
@@ -638,7 +651,7 @@ class SettingsWindow:
                     ImageTk.PhotoImage(logo_im.resize((sz, sz), Image.Resampling.LANCZOS))
                     for sz in (16, 32, 48, 64)
                 ]
-                self.root.iconphoto(True, *self._icon_photos)
+                self.root.iconphoto(self._standalone, *self._icon_photos)
                 self._sidebar_logo = ImageTk.PhotoImage(logo_im.resize((36, 36), Image.Resampling.LANCZOS))
             except Exception:
                 pass
@@ -648,6 +661,7 @@ class SettingsWindow:
         self.root.minsize(self._s(860), self._s(620))
         if ico_path.exists():
             self._apply_win32_taskbar_icon(ico_path)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
 
         self.store_vars: Dict[str, tk.BooleanVar] = {}
         self._cached_stores: List[Dict[str, Any]] = []
@@ -947,7 +961,7 @@ class SettingsWindow:
         _FlatButton(
             btn_group,
             text=self._t("btn_close"),
-            command=self.root.destroy,
+            command=self.close,
             variant="secondary",
             padx=14,
             pady=6,
@@ -2320,7 +2334,7 @@ class SettingsWindow:
     def _launch_setup_wizard(self) -> None:
         try:
             _spawn_app_process(["--wizard"])
-            self.root.destroy()
+            self.close()
         except Exception as exc:
             messagebox.showerror(APP_NAME, str(exc))
 
@@ -2366,7 +2380,7 @@ class SettingsWindow:
                     self.model_var.set(auto_model)
                 self.ai_test_lbl.configure(text=msg, fg=color)
 
-            self.root.after(0, _done)
+            self._safe_ui(_done)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2415,10 +2429,10 @@ class SettingsWindow:
                     trigger=trig,
                 )
                 msg = res.get("message", "Готово!")
-                self.root.after(0, lambda: _finish(msg, msg, False))
+                self._safe_ui(lambda: _finish(msg, msg, False))
             except Exception as exc:
                 err_msg = f"Помилка: {exc}"
-                self.root.after(0, lambda: _finish(err_msg, err_msg, True))
+                self._safe_ui(lambda: _finish(err_msg, err_msg, True))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2442,9 +2456,9 @@ class SettingsWindow:
         def worker() -> None:
             try:
                 info = check_for_updates()
-                self.root.after(0, lambda: self._on_updates_checked(info, None, silent))
+                self._safe_ui(lambda: self._on_updates_checked(info, None, silent))
             except Exception as exc:
-                self.root.after(0, lambda err=str(exc): self._on_updates_checked(None, err, silent))
+                self._safe_ui(lambda err=str(exc): self._on_updates_checked(None, err, silent))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2479,14 +2493,14 @@ class SettingsWindow:
         def on_progress(done: int, total: int) -> None:
             if total > 0:
                 pct = min(100, int(done * 100 / total))
-                self.root.after(0, lambda p=pct: self.btn_install_update.configure(text=f"{p}%"))
+                self._safe_ui(lambda p=pct: self.btn_install_update.configure(text=f"{p}%"))
 
         def worker() -> None:
             try:
                 will_restart, msg = download_and_launch_update(info, progress_cb=on_progress, reopen_settings=True)
-                self.root.after(0, lambda: self._on_update_installed(will_restart, msg, None))
+                self._safe_ui(lambda: self._on_update_installed(will_restart, msg, None))
             except Exception as exc:
-                self.root.after(0, lambda err=str(exc): self._on_update_installed(False, "", err))
+                self._safe_ui(lambda err=str(exc): self._on_update_installed(False, "", err))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2501,14 +2515,54 @@ class SettingsWindow:
         if will_restart:
             self._set_status(self._t("upd_restarting"), kind="ok")
             # Exit immediately without a blocking messagebox so PyInstaller cleans up %TEMP%\_MEI cleanly
-            self.root.after(150, self.root.destroy)
+            def _finish_exit() -> None:
+                self.close()
+                if self._on_app_exit_cb is not None:
+                    self._on_app_exit_cb()
+
+            self.root.after(150, _finish_exit)
         else:
             self.btn_install_update.configure(state="normal", text=self._t("btn_upd_now"))
             self._set_status(self._t("status_ready"), kind="ok")
             messagebox.showinfo(APP_NAME, msg)
 
+    def bring_to_front(self) -> None:
+        try:
+            if not self.root.winfo_exists():
+                return
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            if hwnd:
+                ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                ctypes.windll.user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if self._poll_after_id:
+            try:
+                self.root.after_cancel(self._poll_after_id)
+            except Exception:
+                pass
+            self._poll_after_id = None
+        try:
+            if self.root.winfo_exists():
+                self.root.destroy()
+        except Exception:
+            pass
+        if self._on_close_cb is not None:
+            cb = self._on_close_cb
+            self._on_close_cb = None
+            try:
+                cb()
+            except Exception:
+                pass
+
     def run(self) -> None:
-        self.root.mainloop()
+        if self._standalone:
+            self.root.mainloop()
 
 
 def open_settings_window() -> None:
@@ -4581,8 +4635,16 @@ def open_setup_wizard() -> None:
 class FeedbackDialog:
     """Clean Windows 11 Fluent dialog that opens a pre-filled Outlook feedback draft with sanitized logs."""
 
-    def __init__(self, parent: Optional[tk.Misc] = None, lang: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        parent: Optional[tk.Misc] = None,
+        lang: Optional[str] = None,
+        modal: bool = True,
+        on_close: Optional[Callable[[], None]] = None,
+    ) -> None:
         self._standalone = parent is None
+        self._modal = bool(modal) and not self._standalone
+        self._on_close_cb = on_close
         if lang:
             self._lang = normalize_lang_code(lang)
         else:
@@ -4593,10 +4655,12 @@ class FeedbackDialog:
         self._sending = False
 
         if self._standalone:
+            _enable_dpi_awareness()
             self.win: tk.Misc = tk.Tk()
         else:
             self.win = tk.Toplevel(parent)
-            self.win.transient(parent)
+            if self._modal:
+                self.win.transient(parent)
 
         self.win.title(self._t("fb_win_title", app=APP_NAME))
         self.win.configure(bg=BG_CANVAS)
@@ -4606,7 +4670,10 @@ class FeedbackDialog:
         ico_path = get_asset_path("app.ico")
         if ico_path.exists():
             try:
-                self.win.iconbitmap(default=str(ico_path))
+                if self._standalone:
+                    self.win.iconbitmap(default=str(ico_path))
+                else:
+                    self.win.iconbitmap(str(ico_path))
             except Exception:
                 pass
         logo_path = get_asset_path("logo.png")
@@ -4627,7 +4694,7 @@ class FeedbackDialog:
         except Exception:
             self._dpi_scale = 1.0
 
-        if self._standalone:
+        if self._standalone or not self._modal:
             style = ttk.Style(self.win)
             try:
                 style.theme_use("clam")
@@ -4658,7 +4725,7 @@ class FeedbackDialog:
         sw, sh = self.win.winfo_screenwidth(), self.win.winfo_screenheight()
         w = min(self._s(540), max(460, sw - 60))
         h = min(self._s(470), max(400, sh - 80))
-        if parent is not None and parent.winfo_exists():
+        if self._modal and parent is not None and parent.winfo_exists():
             px = parent.winfo_rootx() + max(0, (parent.winfo_width() - w) // 2)
             py = parent.winfo_rooty() + max(0, (parent.winfo_height() - h) // 2)
             x = max(16, min(sw - w - 16, px))
@@ -4668,11 +4735,12 @@ class FeedbackDialog:
             y = max(16, (sh - h) // 2)
         self.win.geometry(f"{w}x{h}+{x}+{y}")
         self.win.minsize(self._s(480), self._s(420))
+        self.win.protocol("WM_DELETE_WINDOW", self._on_close)
 
         if ico_path.exists():
             _apply_win32_hwnd_icon(self.win, ico_path)
 
-        if not self._standalone:
+        if self._modal:
             try:
                 self.win.grab_set()
             except Exception:
@@ -4826,9 +4894,34 @@ class FeedbackDialog:
             font_size=9,
         ).pack(side="right", padx=(0, 8))
 
+    def bring_to_front(self) -> None:
+        try:
+            if not self.win.winfo_exists():
+                return
+            self.win.deiconify()
+            self.win.lift()
+            self.win.focus_force()
+            hwnd = ctypes.windll.user32.GetParent(self.win.winfo_id()) or self.win.winfo_id()
+            if hwnd:
+                ctypes.windll.user32.ShowWindow(hwnd, 9)
+                ctypes.windll.user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+
     def _on_close(self) -> None:
         if not self._sending:
-            self.win.destroy()
+            try:
+                if self.win.winfo_exists():
+                    self.win.destroy()
+            except Exception:
+                pass
+            if self._on_close_cb is not None:
+                cb = self._on_close_cb
+                self._on_close_cb = None
+                try:
+                    cb()
+                except Exception:
+                    pass
 
     def _on_send(self) -> None:
         if self._sending:
@@ -4868,7 +4961,7 @@ class FeedbackDialog:
 
     def _on_draft_opened(self) -> None:
         self._sending = False
-        self.win.destroy()
+        self._on_close()
 
     def _on_draft_failed(self, err: str, user_msg: str, include_diag: bool) -> None:
         self._sending = False
@@ -4936,6 +5029,12 @@ class TrayMonitor:
         self._current_state: str = ""
         self._last_unread_poll: float = 0.0
         self._last_update_poll: float = 0.0
+        self._ui_queue: "queue.Queue[str]" = queue.Queue()
+        self._ui_host_active: bool = False
+        self._tk_host: Optional[tk.Tk] = None
+        self._settings_win: Optional[SettingsWindow] = None
+        self._feedback_win: Optional[FeedbackDialog] = None
+        self._host_icon_photos: List[ImageTk.PhotoImage] = []
 
     def _t(self, key: str, **kw: Any) -> str:
         try:
@@ -5046,6 +5145,9 @@ class TrayMonitor:
         threading.Thread(target=worker, daemon=True).start()
 
     def _open_settings(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+        if self._ui_host_active:
+            self._ui_queue.put("open_settings")
+            return
         if _focus_existing_window():
             return
         if getattr(sys, "frozen", False):
@@ -5060,6 +5162,9 @@ class TrayMonitor:
         os.startfile(str(get_log_dir()))
 
     def _open_feedback(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+        if self._ui_host_active:
+            self._ui_queue.put("open_feedback")
+            return
         try:
             _spawn_app_process(["--feedback"])
         except Exception as exc:
@@ -5115,9 +5220,90 @@ class TrayMonitor:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _request_shutdown(self) -> None:
+        self._stop_event.set()
+        self._ui_queue.put("quit")
+        if self._icon is not None:
+            try:
+                self._icon.stop()
+            except Exception:
+                pass
+
     def _quit(self, icon: pystray.Icon, _item: pystray.MenuItem) -> None:
         self._stop_event.set()
+        self._ui_queue.put("quit")
         icon.stop()
+
+    def _handle_ui_command(self, cmd: str) -> bool:
+        """Execute a UI command on the main Tk thread. Returns False when the host loop should exit."""
+        if cmd == "quit":
+            if self._feedback_win is not None:
+                try:
+                    self._feedback_win._sending = False
+                    self._feedback_win._on_close()
+                except Exception:
+                    pass
+                self._feedback_win = None
+            if self._settings_win is not None:
+                try:
+                    self._settings_win.close()
+                except Exception:
+                    pass
+                self._settings_win = None
+            if self._tk_host is not None:
+                try:
+                    self._tk_host.quit()
+                except Exception:
+                    pass
+            return False
+
+        if cmd == "open_settings":
+            if self._settings_win is not None:
+                try:
+                    if self._settings_win.root.winfo_exists():
+                        self._settings_win.bring_to_front()
+                        return True
+                except Exception:
+                    pass
+                self._settings_win = None
+            if _focus_existing_window():
+                return True
+            if self._tk_host is not None:
+                try:
+                    self._settings_win = SettingsWindow(
+                        master=self._tk_host,
+                        on_close=lambda: setattr(self, "_settings_win", None),
+                        on_app_exit=self._request_shutdown,
+                    )
+                    self._settings_win.bring_to_front()
+                except Exception as exc:
+                    logger.exception("Failed to open in-process SettingsWindow: %s", exc)
+                    self._settings_win = None
+            return True
+
+        if cmd == "open_feedback":
+            if self._feedback_win is not None:
+                try:
+                    if self._feedback_win.win.winfo_exists():
+                        self._feedback_win.bring_to_front()
+                        return True
+                except Exception:
+                    pass
+                self._feedback_win = None
+            if self._tk_host is not None:
+                try:
+                    self._feedback_win = FeedbackDialog(
+                        parent=self._tk_host,
+                        modal=False,
+                        on_close=lambda: setattr(self, "_feedback_win", None),
+                    )
+                    self._feedback_win.bring_to_front()
+                except Exception as exc:
+                    logger.exception("Failed to open in-process FeedbackDialog: %s", exc)
+                    self._feedback_win = None
+            return True
+
+        return True
 
     def _min_interval_ok(self, sc: dict) -> bool:
         min_mins = int(sc.get("min_interval_minutes", 30))
@@ -5186,9 +5372,7 @@ class TrayMonitor:
         pending_launch_deadline: Optional[float] = None
         while not self._stop_event.is_set():
             if self._stop_win_event and ctypes.windll.kernel32.WaitForSingleObject(self._stop_win_event, 0) == 0:
-                self._stop_event.set()
-                if self._icon is not None:
-                    self._icon.stop()
+                self._request_shutdown()
                 break
             try:
                 cfg = load_config()
@@ -5295,6 +5479,7 @@ class TrayMonitor:
             self._stop_event.wait(5.0)
 
     def run(self) -> None:
+        _enable_dpi_awareness()
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AIMailChecker.App")
         except Exception:
@@ -5307,6 +5492,31 @@ class TrayMonitor:
             register_url_protocol()
         except Exception:
             pass
+
+        # Persistent hidden Tk root on the main thread so Control Center & Feedback open in ~0.1s
+        # without spawning a new PyInstaller --onefile subprocess.
+        host = tk.Tk()
+        host.withdraw()
+        host.title("AIMailCheckerTrayHost")
+        ico_path = get_asset_path("app.ico")
+        if ico_path.exists():
+            try:
+                host.iconbitmap(default=str(ico_path))
+            except Exception:
+                pass
+        logo_path = get_asset_path("logo.png")
+        if logo_path.exists():
+            try:
+                logo_im = Image.open(logo_path).convert("RGBA")
+                self._host_icon_photos = [
+                    ImageTk.PhotoImage(logo_im.resize((sz, sz), Image.Resampling.LANCZOS))
+                    for sz in (16, 32, 48, 64)
+                ]
+                host.iconphoto(True, *self._host_icon_photos)
+            except Exception:
+                pass
+        self._tk_host = host
+        self._ui_host_active = True
 
         menu = pystray.Menu(
             pystray.MenuItem(lambda _i: self._t("tray_open", app=APP_NAME), self._open_settings, default=True),
@@ -5333,10 +5543,43 @@ class TrayMonitor:
                 self._notify(APP_NAME, f"Успішно оновлено до v{__version__}! Усі налаштування збережено.")
             threading.Thread(target=self._background_loop, daemon=True).start()
 
+        def _pump_ui_queue() -> None:
+            keep_going = True
+            while True:
+                try:
+                    cmd = self._ui_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if not self._handle_ui_command(cmd):
+                    keep_going = False
+                    break
+            if keep_going and self._stop_event.is_set():
+                keep_going = self._handle_ui_command("quit")
+            if keep_going:
+                try:
+                    if host.winfo_exists():
+                        host.after(50, _pump_ui_queue)
+                except Exception:
+                    pass
+
         try:
-            self._icon.run(setup=_on_ready)
+            self._icon.run_detached(setup=_on_ready)
+            host.after(50, _pump_ui_queue)
+            host.mainloop()
         finally:
+            self._ui_host_active = False
             self._stop_event.set()
+            if self._icon is not None:
+                try:
+                    self._icon.stop()
+                except Exception:
+                    pass
+            try:
+                if host.winfo_exists():
+                    host.destroy()
+            except Exception:
+                pass
+            self._tk_host = None
             if self._stop_win_event:
                 release_handle(self._stop_win_event)
                 self._stop_win_event = 0

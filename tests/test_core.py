@@ -419,6 +419,23 @@ class TestCoreStorageAndSecurity(unittest.TestCase):
         self.assertIn("[REDACTED]", report)
         self.assertIn(r"C:\Users\[user]", report)
 
+    def test_tray_opens_settings_and_feedback_in_process_without_subprocess(self) -> None:
+        from src import ui
+
+        mon = ui.TrayMonitor()
+        mon._ui_host_active = True
+        with (
+            patch.object(ui.subprocess, "Popen") as mock_popen,
+            patch.object(ui, "_spawn_app_process") as mock_spawn,
+        ):
+            mon._open_settings(None, None)
+            mon._open_feedback(None, None)
+            mock_popen.assert_not_called()
+            mock_spawn.assert_not_called()
+
+        self.assertEqual(mon._ui_queue.get_nowait(), "open_settings")
+        self.assertEqual(mon._ui_queue.get_nowait(), "open_feedback")
+
 
 if __name__ == "__main__":
     unittest.main()

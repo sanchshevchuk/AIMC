@@ -5,6 +5,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.8.3] — 2026-12-15
+
+### Improved
+- **Instant In-Process Tray Window Opening (`src/ui.py`):**
+  - Switched `TrayMonitor` to `pystray.run_detached()` with a lightweight hidden main-thread Tk host (`_ui_queue`) so clicking the tray icon opens the Control Center (`SettingsWindow`, ~0.3s) and Feedback dialog (`FeedbackDialog`, ~0.1s) directly in-process without spawning a new 26.5 MB PyInstaller `--onefile` subprocess or re-extracting `%TEMP%\_MEI*` DLLs.
+  - Added instant `bring_to_front()` focusing when the window is already open, clean shutdown coordination for 1-click self-updates/uninstalls, and `_safe_ui()` guards across all `SettingsWindow` background worker callbacks.
+
+---
+
 ## [0.8.2] — 2026-12-15
 
 ### Added
