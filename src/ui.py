@@ -3,6 +3,7 @@ import ctypes
 import datetime
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -28,6 +29,7 @@ from .core import (
     DEFAULT_PROMPT,
     STOP_EVENT_NAME,
     apply_trust_aimail_protocol,
+    boot_grace_remaining_seconds,
     clean_subprocess_env,
     find_due_schedule_slot,
     get_app_dir,
@@ -4803,6 +4805,10 @@ class TrayMonitor:
         if not running_now and not sc.get("launch_outlook_on_schedule", True):
             return None
 
+        # Wait until Windows has been up for at least 2 minutes so AV/WSC & network finish initializing
+        if boot_grace_remaining_seconds(120.0) > 0:
+            return None
+
         for s in consumed:
             slots[s] = today
         state["last_scheduled_slots"] = slots
@@ -4859,7 +4865,8 @@ class TrayMonitor:
                     self._initial_running_checked = True
                     if running_now and self._outlook_was_running and sc.get("check_on_outlook_start", True):
                         if self._min_interval_ok(sc):
-                            delay = max(5, int(sc.get("outlook_start_delay_sec", 45)))
+                            base_delay = max(5, int(sc.get("outlook_start_delay_sec", 45)))
+                            delay = max(base_delay, int(math.ceil(boot_grace_remaining_seconds(120.0))))
                             pending_start_at = time.time() + delay
                             pending_bypass_interval = False
                             pending_reason = "outlook_start"
@@ -4870,7 +4877,8 @@ class TrayMonitor:
                 # Complete silent-launch handoff once OUTLOOK.EXE appears
                 if pending_launch_slot is not None:
                     if running_now:
-                        delay = max(5, int(sc.get("outlook_start_delay_sec", 45)))
+                        base_delay = max(5, int(sc.get("outlook_start_delay_sec", 45)))
+                        delay = max(base_delay, int(math.ceil(boot_grace_remaining_seconds(120.0))))
                         pending_start_at = time.time() + delay
                         pending_bypass_interval = True
                         pending_reason = f"schedule_{pending_launch_slot}"
@@ -4892,7 +4900,8 @@ class TrayMonitor:
                     if sc.get("check_on_outlook_start", True):
                         can_run = (not self._session_checked_once) or self._min_interval_ok(sc)
                         if can_run:
-                            delay = max(5, int(sc.get("outlook_start_delay_sec", 45)))
+                            base_delay = max(5, int(sc.get("outlook_start_delay_sec", 45)))
+                            delay = max(base_delay, int(math.ceil(boot_grace_remaining_seconds(120.0))))
                             pending_start_at = time.time() + delay
                             pending_bypass_interval = not self._session_checked_once
                             pending_reason = "outlook_start"
@@ -4928,11 +4937,12 @@ class TrayMonitor:
                         pending_launch_deadline = time.time() + 90.0
 
                 if running_now:
-                    # Refresh unread/urgent badge every 25s when idle
+                    # Refresh unread/urgent badge every 25s when idle (after Windows boot grace)
                     if (
                         not self._check_lock.locked()
                         and pending_start_at is None
                         and self._current_state != "error"
+                        and boot_grace_remaining_seconds(120.0) <= 0
                         and (time.time() - self._last_unread_poll) >= 25.0
                     ):
                         self._last_unread_poll = time.time()

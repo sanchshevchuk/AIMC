@@ -737,6 +737,26 @@ def set_windows_autostart(enabled: bool, command_override: str = "") -> None:
                 pass
 
 
+def get_windows_uptime_seconds() -> float:
+    """Return seconds elapsed since Windows booted via kernel32.GetTickCount64."""
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetTickCount64.argtypes = []
+        k32.GetTickCount64.restype = ctypes.c_uint64
+        return float(k32.GetTickCount64()) / 1000.0
+    except Exception:
+        return 999999.0
+
+
+def boot_grace_remaining_seconds(
+    min_uptime_sec: float = 120.0,
+    uptime_sec: Optional[float] = None,
+) -> float:
+    """Return remaining seconds to wait after Windows boot so AV/WSC/network settle."""
+    up = get_windows_uptime_seconds() if uptime_sec is None else float(uptime_sec)
+    return max(0.0, float(min_uptime_sec) - max(0.0, up))
+
+
 def find_due_schedule_slot(
     times: Iterable[Any],
     now: datetime.datetime,

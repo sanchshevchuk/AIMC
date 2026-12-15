@@ -305,6 +305,12 @@ class TestCoreStorageAndSecurity(unittest.TestCase):
         import datetime
         from src import outlook, ui
 
+        # Enabled by default (protected by 2-minute Windows boot grace period)
+        self.assertTrue(core.DEFAULT_CONFIG["schedule"]["launch_outlook_on_schedule"])
+        self.assertEqual(core.boot_grace_remaining_seconds(120.0, uptime_sec=25.0), 95.0)
+        self.assertEqual(core.boot_grace_remaining_seconds(120.0, uptime_sec=120.0), 0.0)
+        self.assertEqual(core.boot_grace_remaining_seconds(120.0, uptime_sec=5000.0), 0.0)
+
         # launch_outlook_minimized uses SW_SHOWMINNOACTIVE (7) with /recycle when Outlook is closed
         popen_calls = []
 
@@ -322,7 +328,7 @@ class TestCoreStorageAndSecurity(unittest.TestCase):
         self.assertEqual(popen_calls[0][0], [r"C:\Fake\OUTLOOK.EXE", "/recycle"])
         self.assertEqual(popen_calls[0][1]["startupinfo"].wShowWindow, 7)
 
-        # TrayMonitor._check_schedule_slots launches Outlook when closed & enabled
+        # TrayMonitor._check_schedule_slots defers during 2-min Windows boot grace, then launches when ready
         saved_states = []
         triggered = []
         mon = ui.TrayMonitor()
@@ -343,27 +349,34 @@ class TestCoreStorageAndSecurity(unittest.TestCase):
             patch.object(mon, "_notify"),
             patch.object(mon, "_set_state"),
         ):
-            # Closed + enabled -> silently launches Outlook and defers check
-            res_slot = mon._check_schedule_slots(sc, running_now=False)
-            self.assertEqual(res_slot, "09:00")
-            self.assertEqual(mock_launch.call_count, 1)
-            self.assertEqual(triggered, [])
-            self.assertEqual(saved_states[-1]["last_scheduled_slots"]["09:00"], "2026-12-15")
+            # During Windows boot grace (< 120s uptime) -> defers cleanly without launching or consuming slot
+            with patch.object(ui, "boot_grace_remaining_seconds", return_value=75.0):
+                self.assertIsNone(mon._check_schedule_slots(sc, running_now=False))
+                self.assertEqual(mock_launch.call_count, 0)
+                self.assertEqual(len(saved_states), 0)
 
-            # Closed + disabled -> does NOT launch Outlook or mark slot done
-            sc_off = {"times": ["09:00"], "launch_outlook_on_schedule": False, "min_interval_minutes": 30}
-            saved_before = len(saved_states)
-            res_off = mon._check_schedule_slots(sc_off, running_now=False)
-            self.assertIsNone(res_off)
-            self.assertEqual(mock_launch.call_count, 1)
-            self.assertEqual(len(saved_states), saved_before)
+            with patch.object(ui, "boot_grace_remaining_seconds", return_value=0.0):
+                # Closed + enabled -> silently launches Outlook and defers check
+                res_slot = mon._check_schedule_slots(sc, running_now=False)
+                self.assertEqual(res_slot, "09:00")
+                self.assertEqual(mock_launch.call_count, 1)
+                self.assertEqual(triggered, [])
+                self.assertEqual(saved_states[-1]["last_scheduled_slots"]["09:00"], "2026-12-15")
 
-            # Running -> triggers check immediately without launching Outlook
-            res_open = mon._check_schedule_slots(sc, running_now=True)
-            self.assertIsNone(res_open)
-            self.assertEqual(mock_launch.call_count, 1)
-            self.assertEqual(len(triggered), 1)
-            self.assertEqual(triggered[0][0], "schedule_09:00")
+                # Closed + disabled -> does NOT launch Outlook or mark slot done
+                sc_off = {"times": ["09:00"], "launch_outlook_on_schedule": False, "min_interval_minutes": 30}
+                saved_before = len(saved_states)
+                res_off = mon._check_schedule_slots(sc_off, running_now=False)
+                self.assertIsNone(res_off)
+                self.assertEqual(mock_launch.call_count, 1)
+                self.assertEqual(len(saved_states), saved_before)
+
+                # Running -> triggers check immediately without launching Outlook
+                res_open = mon._check_schedule_slots(sc, running_now=True)
+                self.assertIsNone(res_open)
+                self.assertEqual(mock_launch.call_count, 1)
+                self.assertEqual(len(triggered), 1)
+                self.assertEqual(triggered[0][0], "schedule_09:00")
 
 
 if __name__ == "__main__":

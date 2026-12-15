@@ -5,6 +5,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.8.0] — 2026-12-15
+
+### Improved
+- **Smart 2-Minute Windows Boot Grace Period (`src/core.py`, `src/ui.py`):**
+  - Added `get_windows_uptime_seconds()` (`kernel32.GetTickCount64`) and `boot_grace_remaining_seconds(120.0)` so `TrayMonitor` automatically waits until Windows has been up for at least 2 minutes before silently launching Classic Outlook, running scheduled checks, or polling Outlook COM for the unread badge.
+  - Prevents early-boot Outlook Object Model Guard prompts caused by Windows Security Center and antivirus services (Windows Defender / ESET) still initializing right after reboot, while keeping the fast `45s` check delay throughout the rest of the day.
+  - Kept `schedule.launch_outlook_on_schedule` enabled by default so scheduled checks run reliably even when Outlook is closed.
+
+---
+
 ## [0.7.9] — 2026-12-15
 
 ### Added & Improved
