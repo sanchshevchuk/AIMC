@@ -5,6 +5,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.8.2] — 2026-12-15
+
+### Added
+- **Built-In Feedback & Bug Report Dialog (`src/ui.py`, `src/outlook.py`, `src/core.py`, `main.py`, `src/ui_i18n.py`):**
+  - Added a dedicated "Feedback / Report bug" button in the Control Center sidebar footer, tray menu, and `--feedback` CLI flag opening a clean Windows 11 Fluent `FeedbackDialog` (localized across all 10 languages).
+  - Added `create_feedback_draft()` to open a pre-filled Classic Outlook email draft addressed to `oleksandr@shevchuk.vn.ua` with optional `aimc_diagnostics.txt` attached (with automatic clipboard fallback if Outlook COM is unavailable).
+  - Added `build_diagnostic_report()` and `sanitize_diagnostic_text()` to attach technical metadata and recent logs while strictly scrubbing API keys, tokens, email addresses, payment cards, IBANs, OTP codes, and Windows usernames.
+
+---
+
 ## [0.8.1] — 2026-12-15
 
 ### Improved

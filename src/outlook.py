@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import subprocess
+import tempfile
 import winreg
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -698,6 +699,37 @@ def save_digest_to_outlook(
             pass
 
         return f"Папка '{target_store.DisplayName} -> {folder.Name}'"
+
+
+def create_feedback_draft(
+    to_email: str,
+    subject: str,
+    body: str,
+    attachment_text: str = "",
+    attachment_name: str = "aimc_diagnostics.txt",
+) -> None:
+    """Open a pre-filled feedback/bug-report draft in Classic Outlook (optionally attaching sanitized diagnostics)."""
+    tmp_path: Optional[Path] = None
+    try:
+        if attachment_text:
+            safe_name = re.sub(r"[^A-Za-z0-9._\-]", "_", attachment_name or "aimc_diagnostics.txt")
+            tmp_path = Path(tempfile.gettempdir()) / f"aimc_{os.getpid()}_{safe_name}"
+            tmp_path.write_text(attachment_text, encoding="utf-8")
+
+        with com_session() as (ol, _):
+            mail = ol.CreateItem(0)  # olMailItem
+            mail.To = (to_email or "").strip()
+            mail.Subject = subject
+            mail.Body = body
+            if tmp_path is not None and tmp_path.exists():
+                mail.Attachments.Add(str(tmp_path), 1, 1, attachment_name or "aimc_diagnostics.txt")
+            mail.Display(False)
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def open_email_in_outlook(entry_id: str, store_id: str = "") -> None:

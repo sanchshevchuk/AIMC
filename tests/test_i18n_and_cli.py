@@ -67,6 +67,17 @@ class TestI18nAndCLI(unittest.TestCase):
             self.assertEqual(rc, 0)
             mock_wizard.assert_called_once()
 
+    def test_cli_feedback_flag_dispatches(self) -> None:
+        with (
+            patch("sys.argv", ["main.py", "--feedback"]),
+            patch.object(app_main, "setup_logging"),
+            patch.object(app_main, "cleanup_stale_update_backups"),
+            patch("src.ui.open_feedback_window") as mock_fb,
+        ):
+            rc = app_main.main()
+            self.assertEqual(rc, 0)
+            mock_fb.assert_called_once()
+
     def test_digest_subject_includes_localized_trigger_mode(self) -> None:
         self.assertEqual(format_digest_trigger("Старт Outlook", "uk"), "Старт Outlook")
         self.assertEqual(format_digest_trigger("outlook_start", "en"), "On Startup")

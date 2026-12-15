@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -337,6 +338,87 @@ def redact_sensitive_text(text: str) -> str:
     out = _SECRET_ASSIGN_RE.sub(r"\1[REDACTED]", out)
     out = _OTP_RE.sub(r"\1[REDACTED-OTP]", out)
     return out
+
+
+_DIAG_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_DIAG_TOKEN_RE = re.compile(
+    r"(?:AIza[0-9A-Za-z_\-]{20,}|sk-(?:ant-|proj-)?[0-9A-Za-z_\-]{16,}|Bearer\s+[0-9A-Za-z._\-]{12,}|([?&](?:key|api_key|token)=)[^&\s]+)",
+    re.IGNORECASE,
+)
+_DIAG_USERPATH_RE = re.compile(r"([A-Za-z]:\\Users\\)([^\\/\r\n]+)", re.IGNORECASE)
+
+
+def sanitize_diagnostic_text(text: str) -> str:
+    """Scrub API keys, tokens, email addresses, Windows usernames, and sensitive data from diagnostics."""
+    if not text:
+        return ""
+    out = redact_sensitive_text(text)
+
+    def _mask_tok(m: re.Match) -> str:
+        prefix = m.group(1)
+        return f"{prefix}[REDACTED]" if prefix else "[REDACTED]"
+
+    out = _DIAG_TOKEN_RE.sub(_mask_tok, out)
+    out = _DIAG_EMAIL_RE.sub("[email]", out)
+    out = _DIAG_USERPATH_RE.sub(r"\1[user]", out)
+    return out
+
+
+def build_diagnostic_report(include_logs: bool = True, max_log_lines: int = 80) -> str:
+    """Build a privacy-sanitized technical diagnostic report for bug reports (never includes API keys or mail text)."""
+    cfg = load_config()
+    state = load_state()
+    prov = str(cfg.get("provider") or "gemini")
+    pcfg = (cfg.get("providers") or {}).get(prov) or {}
+    model = str(pcfg.get("model") or "")
+    ol = cfg.get("outlook") or {}
+    sc = cfg.get("schedule") or {}
+    pr = cfg.get("prompt") or {}
+
+    lines = [
+        f"=== {APP_NAME} Diagnostics ===",
+        f"Generated: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"App version: {__version__} (frozen={bool(getattr(sys, 'frozen', False))}, python={sys.version.split()[0]})",
+        f"OS: {platform.platform()}",
+        f"UI/Digest language: {pr.get('language', 'uk')}",
+        f"Provider / Model: {prov} / {model}",
+        f"Outlook: scope={ol.get('digest_scope', 'combined')}, lookback={ol.get('lookback_hours', 24)}h, "
+        f"max_per_store={ol.get('max_emails_per_store', 50)}, selected_stores={len(ol.get('selected_stores') or [])}, "
+        f"only_unread={bool(ol.get('only_unread', False))}, skip_replied={bool(ol.get('skip_replied', False))}, "
+        f"skip_bulk={bool(ol.get('skip_bulk', True))}",
+        f"Trusted aimail:// protocol: {is_aimail_protocol_trusted()}",
+        f"Schedule: on_start={bool(sc.get('check_on_outlook_start', True))}, "
+        f"launch_minimized={bool(sc.get('launch_outlook_on_schedule', True))}, "
+        f"times={sc.get('times') or []}, delay={sc.get('outlook_start_delay_sec', 45)}s, "
+        f"min_interval={sc.get('min_interval_minutes', 30)}m, autostart={bool(sc.get('autostart_windows', True))}",
+    ]
+
+    history = [h for h in (state.get("history") or []) if isinstance(h, dict)][:5]
+    if history:
+        lines.append("")
+        lines.append("=== Recent Checks (sanitized) ===")
+        for h in history:
+            t_str = str(h.get("time") or "")
+            trig = str(h.get("trigger") or "")
+            st_code = str(h.get("status") or "")
+            msg = sanitize_diagnostic_text(str(h.get("message") or ""))
+            lines.append(f"- [{t_str}] ({trig}) {st_code}: {msg}")
+
+    if include_logs:
+        log_file = get_log_dir() / "ai_mail_checker.log"
+        lines.append("")
+        lines.append(f"=== Recent Log Tail (last {max_log_lines} lines, sanitized) ===")
+        if log_file.exists():
+            try:
+                raw_lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                tail = raw_lines[-max(1, int(max_log_lines)):]
+                lines.extend(sanitize_diagnostic_text(ln) for ln in tail)
+            except Exception as exc:
+                lines.append(f"(Could not read log file: {exc})")
+        else:
+            lines.append("(No log file yet)")
+
+    return "\n".join(lines) + "\n"
 
 
 # ---------------------------------------------------------------------------

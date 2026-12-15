@@ -84,6 +84,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=f"{APP_NAME} v{__version__}")
     parser.add_argument("--settings", action="store_true", help="Open settings UI")
     parser.add_argument("--wizard", action="store_true", help="Open first-run setup wizard")
+    parser.add_argument("--feedback", action="store_true", help="Open feedback / bug report dialog")
     parser.add_argument("--check-now", action="store_true", help="Run one check immediately")
     parser.add_argument("--all", action="store_true", help="Include already seen emails within window")
     parser.add_argument("--offline-preview", action="store_true", help="Generate preview without AI API")
@@ -161,6 +162,12 @@ def main() -> int:
         from src.ui import open_setup_wizard
 
         open_setup_wizard()
+        return 0
+
+    if args.feedback:
+        from src.ui import open_feedback_window
+
+        open_feedback_window()
         return 0
 
     if args.settings:

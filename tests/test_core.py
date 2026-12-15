@@ -379,6 +379,46 @@ class TestCoreStorageAndSecurity(unittest.TestCase):
                 self.assertEqual(len(triggered), 1)
                 self.assertEqual(triggered[0][0], "schedule_09:00")
 
+    def test_diagnostic_report_sanitizes_secrets_emails_and_usernames(self) -> None:
+        raw_log = (
+            "2026-12-15 09:10:19 [INFO] src.ai: OK -> Папка 'boss.private@company.ua -> AI Digest'\n"
+            "2026-12-15 09:10:20 [ERROR] Key AIzaSyD1234567890ABCDEFGHIJKLMN failed for sk-proj-secret1234567890abcd\n"
+            r"2026-12-15 09:10:21 [INFO] Path C:\Users\sanch\AppData\Local\AIMailChecker\config.json"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp)
+            (log_dir / "ai_mail_checker.log").write_text(raw_log, encoding="utf-8")
+            cfg = core.copy.deepcopy(core.DEFAULT_CONFIG)
+            cfg["providers"]["gemini"]["api_key"] = "AIzaSyD9999999999SECRETKEYVALUE12345"
+            cfg["outlook"]["selected_stores"] = ["boss.private@company.ua"]
+            st = {
+                "history": [
+                    {
+                        "time": "15.12 09:10",
+                        "trigger": "Розклад 09:00",
+                        "status": "ok",
+                        "message": "Delivered to boss.private@company.ua",
+                    }
+                ]
+            }
+            with (
+                patch.object(core, "load_config", return_value=cfg),
+                patch.object(core, "load_state", return_value=st),
+                patch.object(core, "get_log_dir", return_value=log_dir),
+                patch.object(core, "is_aimail_protocol_trusted", return_value=True),
+            ):
+                report = core.build_diagnostic_report(include_logs=True, max_log_lines=20)
+
+        self.assertIn("App version:", report)
+        self.assertIn("selected_stores=1", report)
+        self.assertNotIn("boss.private@company.ua", report)
+        self.assertNotIn("AIzaSyD", report)
+        self.assertNotIn("sk-proj-secret", report)
+        self.assertNotIn(r"\Users\sanch", report)
+        self.assertIn("[email]", report)
+        self.assertIn("[REDACTED]", report)
+        self.assertIn(r"C:\Users\[user]", report)
+
 
 if __name__ == "__main__":
     unittest.main()

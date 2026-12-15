@@ -17,7 +17,7 @@ import webbrowser
 import pystray
 from PIL import Image, ImageDraw, ImageTk
 
-from . import APP_NAME, AUTHOR_NAME, GITHUB_REPO, __version__
+from . import APP_NAME, AUTHOR_NAME, FEEDBACK_EMAIL, GITHUB_REPO, __version__
 from .ai import (
     fetch_available_models,
     format_model_option,
@@ -30,6 +30,7 @@ from .core import (
     STOP_EVENT_NAME,
     apply_trust_aimail_protocol,
     boot_grace_remaining_seconds,
+    build_diagnostic_report,
     clean_subprocess_env,
     find_due_schedule_slot,
     get_app_dir,
@@ -54,6 +55,7 @@ from .core import (
 from .i18n import LANG_CODE_TO_LABEL, LANGUAGE_CHOICES, normalize_lang_code
 from .ui_i18n import detect_windows_lang, tr
 from .outlook import (
+    create_feedback_draft,
     get_unread_digest_status,
     is_outlook_running,
     launch_outlook_minimized,
@@ -1023,7 +1025,17 @@ class SettingsWindow:
             pady=4,
             font_size=8,
         )
-        self.btn_check_update.pack(fill="x", pady=(0, 8))
+        self.btn_check_update.pack(fill="x", pady=(0, 5))
+        self.btn_feedback = _FlatButton(
+            sb_footer,
+            text=self._t("btn_feedback"),
+            command=self._open_feedback_dialog,
+            variant="subtle",
+            padx=8,
+            pady=4,
+            font_size=8,
+        )
+        self.btn_feedback.pack(fill="x", pady=(0, 8))
         tk.Label(
             sb_footer,
             text=self._t("version_lbl", v=__version__),
@@ -2309,6 +2321,12 @@ class SettingsWindow:
         try:
             _spawn_app_process(["--wizard"])
             self.root.destroy()
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, str(exc))
+
+    def _open_feedback_dialog(self) -> None:
+        try:
+            FeedbackDialog(parent=self.root, lang=self._lang)
         except Exception as exc:
             messagebox.showerror(APP_NAME, str(exc))
 
@@ -4557,6 +4575,329 @@ def open_setup_wizard() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Feedback / Bug Report Dialog (Outlook Draft + Sanitized Diagnostics)
+# ---------------------------------------------------------------------------
+
+class FeedbackDialog:
+    """Clean Windows 11 Fluent dialog that opens a pre-filled Outlook feedback draft with sanitized logs."""
+
+    def __init__(self, parent: Optional[tk.Misc] = None, lang: Optional[str] = None) -> None:
+        self._standalone = parent is None
+        if lang:
+            self._lang = normalize_lang_code(lang)
+        else:
+            try:
+                self._lang = normalize_lang_code(load_config().get("prompt", {}).get("language") or "uk")
+            except Exception:
+                self._lang = "uk"
+        self._sending = False
+
+        if self._standalone:
+            self.win: tk.Misc = tk.Tk()
+        else:
+            self.win = tk.Toplevel(parent)
+            self.win.transient(parent)
+
+        self.win.title(self._t("fb_win_title", app=APP_NAME))
+        self.win.configure(bg=BG_CANVAS)
+
+        self._icon_photos: List[ImageTk.PhotoImage] = []
+        self._banner_logo: Optional[ImageTk.PhotoImage] = None
+        ico_path = get_asset_path("app.ico")
+        if ico_path.exists():
+            try:
+                self.win.iconbitmap(default=str(ico_path))
+            except Exception:
+                pass
+        logo_path = get_asset_path("logo.png")
+        if logo_path.exists():
+            try:
+                logo_im = Image.open(logo_path).convert("RGBA")
+                self._icon_photos = [
+                    ImageTk.PhotoImage(logo_im.resize((sz, sz), Image.Resampling.LANCZOS))
+                    for sz in (16, 32, 48, 64)
+                ]
+                self.win.iconphoto(self._standalone, *self._icon_photos)
+                self._banner_logo = ImageTk.PhotoImage(logo_im.resize((28, 28), Image.Resampling.LANCZOS))
+            except Exception:
+                pass
+
+        try:
+            self._dpi_scale = max(1.0, min(2.5, float(self.win.winfo_fpixels("1i")) / 96.0))
+        except Exception:
+            self._dpi_scale = 1.0
+
+        if self._standalone:
+            style = ttk.Style(self.win)
+            try:
+                style.theme_use("clam")
+            except Exception:
+                pass
+            for widget_cls in ("Card.TCheckbutton", "Card.TRadiobutton"):
+                style.configure(
+                    widget_cls,
+                    font=(UI_FONT, 9),
+                    background=BG_CARD,
+                    foreground=INK_PRIMARY,
+                    indicatorbackground=BG_CARD,
+                    indicatorforeground=BRAND_NAVY,
+                    focuscolor=BG_CARD,
+                    padding=(2, 3),
+                )
+                style.map(
+                    widget_cls,
+                    background=[("active", BG_CARD)],
+                    indicatorbackground=[("selected", BRAND_NAVY), ("active", "#E0F2FE")],
+                    indicatorforeground=[("selected", "#FFFFFF")],
+                )
+            _install_clipboard_bindings(self.win, lambda k: self._t(k))
+
+        self._build_ui()
+
+        self.win.update_idletasks()
+        sw, sh = self.win.winfo_screenwidth(), self.win.winfo_screenheight()
+        w = min(self._s(540), max(460, sw - 60))
+        h = min(self._s(470), max(400, sh - 80))
+        if parent is not None and parent.winfo_exists():
+            px = parent.winfo_rootx() + max(0, (parent.winfo_width() - w) // 2)
+            py = parent.winfo_rooty() + max(0, (parent.winfo_height() - h) // 2)
+            x = max(16, min(sw - w - 16, px))
+            y = max(16, min(sh - h - 16, py))
+        else:
+            x = max(16, (sw - w) // 2)
+            y = max(16, (sh - h) // 2)
+        self.win.geometry(f"{w}x{h}+{x}+{y}")
+        self.win.minsize(self._s(480), self._s(420))
+
+        if ico_path.exists():
+            _apply_win32_hwnd_icon(self.win, ico_path)
+
+        if not self._standalone:
+            try:
+                self.win.grab_set()
+            except Exception:
+                pass
+        self.msg_text.focus_set()
+
+    def _t(self, key: str, **kw: Any) -> str:
+        return tr(self._lang, key, **kw)
+
+    def _s(self, px: int) -> int:
+        return int(round(px * self._dpi_scale))
+
+    def _safe_ui(self, fn: Callable[[], None]) -> None:
+        try:
+            if self.win.winfo_exists():
+                self.win.after(0, fn)
+        except Exception:
+            pass
+
+    def _build_ui(self) -> None:
+        # Brand Navy top banner
+        hdr = tk.Frame(self.win, bg=BRAND_NAVY, padx=18, pady=12)
+        hdr.pack(fill="x")
+        if self._banner_logo is not None:
+            tk.Label(hdr, image=self._banner_logo, bg=BRAND_NAVY).pack(side="left", padx=(0, 10))
+        hdr_txt = tk.Frame(hdr, bg=BRAND_NAVY)
+        hdr_txt.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            hdr_txt,
+            text=self._t("fb_title"),
+            font=(UI_FONT, 12, "bold"),
+            bg=BRAND_NAVY,
+            fg="#FFFFFF",
+            anchor="w",
+        ).pack(anchor="w")
+        tk.Label(
+            hdr_txt,
+            text=self._t("fb_sub", email=FEEDBACK_EMAIL),
+            font=(UI_FONT, 8),
+            bg=BRAND_NAVY,
+            fg="#CBD5E1",
+            anchor="w",
+        ).pack(anchor="w", pady=(1, 0))
+        tk.Frame(self.win, bg=BRAND_ACCENT, height=2).pack(fill="x")
+
+        # Main card
+        body_wrap = tk.Frame(self.win, bg=BG_CANVAS, padx=16, pady=14)
+        body_wrap.pack(fill="both", expand=True)
+
+        card, inner = _make_card(body_wrap, pad=(15, 13))
+        card.pack(fill="both", expand=True)
+
+        # Kind selector
+        self.kind_var = tk.StringVar(value="bug")
+        kind_row = tk.Frame(inner, bg=BG_CARD)
+        kind_row.pack(fill="x", pady=(0, 10))
+        ttk.Radiobutton(
+            kind_row,
+            text=self._t("fb_kind_bug"),
+            variable=self.kind_var,
+            value="bug",
+            style="Card.TRadiobutton",
+        ).pack(side="left", padx=(0, 18))
+        ttk.Radiobutton(
+            kind_row,
+            text=self._t("fb_kind_idea"),
+            variable=self.kind_var,
+            value="idea",
+            style="Card.TRadiobutton",
+        ).pack(side="left")
+
+        tk.Label(
+            inner,
+            text=self._t("fb_msg_lbl"),
+            font=(UI_FONT, 9, "bold"),
+            bg=BG_CARD,
+            fg=INK_PRIMARY,
+            anchor="w",
+        ).pack(fill="x", pady=(0, 5))
+
+        txt_border = tk.Frame(inner, bg=BORDER_INPUT, padx=1, pady=1)
+        txt_border.pack(fill="both", expand=True, pady=(0, 10))
+        self.msg_text = scrolledtext.ScrolledText(
+            txt_border,
+            wrap="word",
+            height=6,
+            font=(UI_FONT, 9),
+            bg=BG_CARD,
+            fg=INK_PRIMARY,
+            insertbackground=INK_PRIMARY,
+            relief="flat",
+            bd=0,
+            padx=9,
+            pady=7,
+            selectbackground="#E0F2FE",
+            selectforeground=BRAND_NAVY,
+        )
+        self.msg_text.pack(fill="both", expand=True)
+
+        self.diag_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            inner,
+            text=self._t("fb_chk_diag"),
+            variable=self.diag_var,
+            style="Card.TCheckbutton",
+        ).pack(anchor="w")
+        tk.Label(
+            inner,
+            text=self._t("fb_screenshot_tip"),
+            font=(UI_FONT, 8),
+            bg=BG_CARD,
+            fg=INK_MUTED,
+            anchor="w",
+            justify="left",
+            wraplength=self._s(455),
+        ).pack(anchor="w", pady=(3, 0), padx=(22, 0))
+
+        # Footer action bar
+        tk.Frame(self.win, bg=BORDER, height=1).pack(fill="x")
+        footer = tk.Frame(self.win, bg=BG_CARD, padx=16, pady=10)
+        footer.pack(fill="x")
+
+        self.status_lbl = tk.Label(
+            footer,
+            text="",
+            font=(UI_FONT, 8),
+            bg=BG_CARD,
+            fg=INK_MUTED,
+            anchor="w",
+        )
+        self.status_lbl.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        self.btn_send = _FlatButton(
+            footer,
+            text=self._t("fb_btn_send"),
+            command=self._on_send,
+            variant="primary",
+            padx=14,
+            pady=6,
+            font_size=9,
+        )
+        self.btn_send.pack(side="right")
+
+        _FlatButton(
+            footer,
+            text=self._t("btn_close"),
+            command=self._on_close,
+            variant="subtle",
+            padx=12,
+            pady=6,
+            font_size=9,
+        ).pack(side="right", padx=(0, 8))
+
+    def _on_close(self) -> None:
+        if not self._sending:
+            self.win.destroy()
+
+    def _on_send(self) -> None:
+        if self._sending:
+            return
+        user_msg = self.msg_text.get("1.0", "end").strip()
+        if not user_msg:
+            self.status_lbl.configure(text=self._t("fb_err_empty"), fg=SEM_ERR)
+            self.msg_text.focus_set()
+            return
+
+        include_diag = bool(self.diag_var.get())
+        kind = self.kind_var.get()
+        kind_tag = "Bug" if kind == "bug" else "Idea"
+        subject = f"[{APP_NAME} v{__version__}] {kind_tag}"
+        body = f"{user_msg}\n\n---\n{self._t('fb_mail_footer', v=__version__)}\n"
+
+        self._sending = True
+        self.btn_send.configure(state="disabled")
+        self.status_lbl.configure(text=self._t("fb_opening_outlook"), fg=INK_BODY)
+
+        def worker() -> None:
+            try:
+                diag = build_diagnostic_report(include_logs=True) if include_diag else ""
+                create_feedback_draft(
+                    to_email=FEEDBACK_EMAIL,
+                    subject=subject,
+                    body=body,
+                    attachment_text=diag,
+                    attachment_name="aimc_diagnostics.txt",
+                )
+                self._safe_ui(self._on_draft_opened)
+            except Exception as exc:
+                logger.warning("Failed to open Outlook feedback draft: %s", exc)
+                self._safe_ui(lambda e=str(exc): self._on_draft_failed(e, user_msg, include_diag))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_draft_opened(self) -> None:
+        self._sending = False
+        self.win.destroy()
+
+    def _on_draft_failed(self, err: str, user_msg: str, include_diag: bool) -> None:
+        self._sending = False
+        self.btn_send.configure(state="normal")
+        self.status_lbl.configure(text=self._t("fb_err_outlook_short"), fg=SEM_ERR)
+        try:
+            full_txt = f"To: {FEEDBACK_EMAIL}\n\n{user_msg}"
+            if include_diag:
+                full_txt += "\n\n" + build_diagnostic_report(include_logs=True)
+            self.win.clipboard_clear()
+            self.win.clipboard_append(full_txt)
+        except Exception:
+            pass
+        messagebox.showerror(APP_NAME, self._t("fb_err_outlook", email=FEEDBACK_EMAIL, err=err))
+
+    def run(self) -> None:
+        if self._standalone:
+            self.win.mainloop()
+
+
+def open_feedback_window() -> None:
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AIMailChecker.App")
+    except Exception:
+        pass
+    FeedbackDialog(parent=None).run()
+
+
+# ---------------------------------------------------------------------------
 # Windows System Tray Monitor
 # ---------------------------------------------------------------------------
 
@@ -4717,6 +5058,12 @@ class TrayMonitor:
 
     def _open_logs(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
         os.startfile(str(get_log_dir()))
+
+    def _open_feedback(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+        try:
+            _spawn_app_process(["--feedback"])
+        except Exception as exc:
+            self._notify(APP_NAME, f"Не вдалося відкрити форму зворотного зв'язку: {exc}")
 
     def _manual_check_update(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
         def worker() -> None:
@@ -4971,6 +5318,7 @@ class TrayMonitor:
             ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(lambda _i: self._t("tray_update"), self._manual_check_update),
+            pystray.MenuItem(lambda _i: self._t("tray_feedback"), self._open_feedback),
             pystray.MenuItem(lambda _i: self._t("tray_logs"), self._open_logs),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(lambda _i: self._t("tray_exit"), self._quit),

@@ -1,5 +1,6 @@
 APP_NAME = "AI Mail Checker"
-__version__ = "0.8.1"
+__version__ = "0.8.2"
 AUTHOR_NAME = "Oleksandr Shevchuk"
 GITHUB_REPO = "sanchshevchuk/AIMC"
+FEEDBACK_EMAIL = "oleksandr@shevchuk.vn.ua"
 EXE_ASSET_NAME = "AIMailChecker.exe"
