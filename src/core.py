@@ -763,11 +763,13 @@ def _is_aimail_protocol_trusted_in_hive(root: int) -> bool:
     return False
 
 
-def is_aimail_protocol_trusted() -> bool:
+def is_aimail_protocol_trusted(include_hklm: bool = True) -> bool:
     """True only when aimail: exists under Office Policies Trusted Protocols (which Outlook actually honors)."""
-    return _is_aimail_protocol_trusted_in_hive(winreg.HKEY_CURRENT_USER) or _is_aimail_protocol_trusted_in_hive(
-        winreg.HKEY_LOCAL_MACHINE
-    )
+    if _is_aimail_protocol_trusted_in_hive(winreg.HKEY_CURRENT_USER):
+        return True
+    if include_hklm:
+        return _is_aimail_protocol_trusted_in_hive(winreg.HKEY_LOCAL_MACHINE)
+    return False
 
 
 def _write_and_launch_add_trust_reg() -> Path:
@@ -834,7 +836,7 @@ def remove_trust_aimail_protocol() -> Tuple[bool, str]:
         ):
             _delete_reg_tree(winreg.HKEY_CURRENT_USER, prefix)
 
-    if not _is_aimail_protocol_trusted_in_hive(winreg.HKEY_CURRENT_USER):
+    if not is_aimail_protocol_trusted(include_hklm=False):
         if _is_aimail_protocol_trusted_in_hive(winreg.HKEY_LOCAL_MACHINE):
             return (
                 False,
@@ -1455,7 +1457,7 @@ def uninstall_per_user(quiet: bool = False, keep_config: Optional[bool] = None) 
             _delete_reg_tree(winreg.HKEY_CURRENT_USER, prefix)
 
     policies_reg_opened = False
-    if _is_aimail_protocol_trusted_in_hive(winreg.HKEY_CURRENT_USER) and not quiet:
+    if is_aimail_protocol_trusted(include_hklm=False) and not quiet:
         try:
             _write_and_launch_remove_trust_reg()
             policies_reg_opened = True
