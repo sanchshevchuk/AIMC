@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import webbrowser
 
 import pystray
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageDraw, ImageEnhance, ImageTk
 
 from . import APP_NAME, AUTHOR_NAME, FEEDBACK_EMAIL, GITHUB_REPO, __version__
 from .ai import (
@@ -5001,26 +5001,165 @@ def open_feedback_window() -> None:
 # Windows System Tray Monitor
 # ---------------------------------------------------------------------------
 
-def _load_tray_icon(state: str = "idle") -> Image.Image:
-    png_path = get_asset_path(f"tray_{state}.png")
+_TRAY_ANIM_CACHE: Dict[str, Tuple[List[Image.Image], float]] = {}
+
+
+def _load_tray_base_256() -> Image.Image:
+    png_path = get_asset_path("tray_idle.png")
     if png_path.exists():
         try:
-            return Image.open(png_path).convert("RGBA")
+            return Image.open(png_path).convert("RGBA").resize((256, 256), Image.Resampling.LANCZOS)
         except Exception:
             pass
-    colors = {
-        "idle": BRAND_NAVY,
-        "unread": SEM_OK,
-        "urgent": SEM_ERR,
-        "busy": "#D97706",
-        "error": SEM_ERR,
-    }
-    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    img = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle((4, 4, 60, 60), radius=12, fill=colors.get(state, BRAND_NAVY))
-    draw.rectangle((14, 20, 50, 46), fill="#FFFFFF")
-    draw.line([(14, 20), (32, 35), (50, 20)], fill=colors.get(state, BRAND_NAVY), width=3)
+    draw.rounded_rectangle((16, 16, 240, 240), radius=48, fill=BRAND_NAVY)
+    draw.rectangle((56, 80, 200, 184), fill="#FFFFFF")
+    draw.line([(56, 80), (128, 140), (200, 80)], fill=BRAND_NAVY, width=12)
     return img
+
+
+def _render_tray_frame(base_256: Image.Image, drawer: Callable[[ImageDraw.ImageDraw], None]) -> Image.Image:
+    canvas = base_256.copy()
+    drawer(ImageDraw.Draw(canvas))
+    return canvas.resize((64, 64), Image.Resampling.LANCZOS)
+
+
+def _draw_badge_base(
+    draw: ImageDraw.ImageDraw,
+    fill: str,
+    radius: int = 52,
+    ring_color: str = "#FFFFFF",
+    ring_width: int = 11,
+    cx: int = 186,
+    cy: int = 70,
+) -> None:
+    r_out = radius + ring_width
+    draw.ellipse((cx - r_out, cy - r_out, cx + r_out, cy + r_out), fill=ring_color)
+    draw.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), fill=fill)
+
+
+def _get_tray_animation(state: str = "idle") -> Tuple[List[Image.Image], float]:
+    """Return cached (frames, interval_sec) for a tray state. interval_sec == 0.0 means static."""
+    cached = _TRAY_ANIM_CACHE.get(state)
+    if cached is not None:
+        return cached
+
+    base = _load_tray_base_256()
+    frames: List[Image.Image] = []
+    interval = 0.0
+    cx, cy = 186, 70
+
+    if state == "waiting":
+        # Desaturated calm icon + slate hollow indicator so closed Outlook is recognizable at a glance
+        dim = ImageEnhance.Color(base).enhance(0.28)
+        dim = ImageEnhance.Brightness(dim).enhance(0.84)
+
+        def _draw_wait(d: ImageDraw.ImageDraw) -> None:
+            _draw_badge_base(d, fill="#64748B", radius=42, ring_color="#F8FAFC", ring_width=10, cx=190, cy=66)
+            d.ellipse((190 - 18, 66 - 18, 190 + 18, 66 + 18), fill="#E2E8F0")
+
+        frames = [_render_tray_frame(dim, _draw_wait)]
+        interval = 0.0
+
+    elif state == "pending":
+        # Rotating sky-blue countdown sweep (6 frames) — waiting for Outlook sync before check
+        for idx in range(6):
+            start = (idx * 60 - 90) % 360
+
+            def _draw_pend(d: ImageDraw.ImageDraw, s: int = start) -> None:
+                _draw_badge_base(d, fill="#0284C7", radius=52, ring_color="#FFFFFF", ring_width=11, cx=cx, cy=cy)
+                d.pieslice((cx - 34, cy - 34, cx + 34, cy + 34), start=s, end=s + 135, fill="#E0F2FE")
+                d.ellipse((cx - 12, cy - 12, cx + 12, cy + 12), fill="#0284C7")
+
+            frames.append(_render_tray_frame(base, _draw_pend))
+        interval = 0.55
+
+    elif state == "busy":
+        # Smooth rotating amber spinner (6 frames) — actively checking mail / running AI
+        for idx in range(6):
+            start = (idx * 60 - 90) % 360
+
+            def _draw_busy(d: ImageDraw.ImageDraw, s: int = start) -> None:
+                _draw_badge_base(d, fill="#F59E0B", radius=54, ring_color="#FFFFFF", ring_width=11, cx=cx, cy=cy)
+                d.arc((cx - 32, cy - 32, cx + 32, cy + 32), start=s, end=s + 225, fill="#FFFFFF", width=15)
+
+            frames.append(_render_tray_frame(base, _draw_busy))
+        interval = 0.28
+
+    elif state == "unread":
+        # Gentle breathing emerald indicator (2 frames, calm cadence)
+        def _draw_u0(d: ImageDraw.ImageDraw) -> None:
+            _draw_badge_base(d, fill="#10B981", radius=48, ring_color="#FFFFFF", ring_width=11, cx=cx, cy=cy)
+
+        def _draw_u1(d: ImageDraw.ImageDraw) -> None:
+            _draw_badge_base(d, fill="#059669", radius=54, ring_color="#A7F3D0", ring_width=12, cx=cx, cy=cy)
+
+        frames = [_render_tray_frame(base, _draw_u0), _render_tray_frame(base, _draw_u1)]
+        interval = 1.40
+
+    elif state == "urgent":
+        # Unmistakable red '!' heartbeat pulse (2 frames)
+        def _draw_urg(d: ImageDraw.ImageDraw, pulse: bool) -> None:
+            _draw_badge_base(
+                d,
+                fill="#DC2626" if pulse else "#EF4444",
+                radius=55 if pulse else 49,
+                ring_color="#FECACA" if pulse else "#FFFFFF",
+                ring_width=12 if pulse else 11,
+                cx=cx,
+                cy=cy,
+            )
+            d.rounded_rectangle((cx - 9, cy - 34, cx + 9, cy + 5), radius=7, fill="#FFFFFF")
+            d.ellipse((cx - 10, cy + 14, cx + 10, cy + 34), fill="#FFFFFF")
+
+        frames = [
+            _render_tray_frame(base, lambda d: _draw_urg(d, False)),
+            _render_tray_frame(base, lambda d: _draw_urg(d, True)),
+        ]
+        interval = 0.65
+
+    elif state == "error":
+        # Pulsing red 'X' badge (2 frames)
+        def _draw_err(d: ImageDraw.ImageDraw, pulse: bool) -> None:
+            _draw_badge_base(
+                d,
+                fill="#B91C1C" if pulse else "#DC2626",
+                radius=55 if pulse else 49,
+                ring_color="#FECACA" if pulse else "#FFFFFF",
+                ring_width=12 if pulse else 11,
+                cx=cx,
+                cy=cy,
+            )
+            d.line([(cx - 22, cy - 22), (cx + 22, cy + 22)], fill="#FFFFFF", width=15)
+            d.line([(cx + 22, cy - 22), (cx - 22, cy + 22)], fill="#FFFFFF", width=15)
+
+        frames = [
+            _render_tray_frame(base, lambda d: _draw_err(d, False)),
+            _render_tray_frame(base, lambda d: _draw_err(d, True)),
+        ]
+        interval = 0.90
+
+    else:
+        # "idle" — crisp full-color brand icon (static)
+        png_path = get_asset_path("tray_idle.png")
+        if png_path.exists():
+            try:
+                frames = [Image.open(png_path).convert("RGBA")]
+            except Exception:
+                frames = [base.resize((64, 64), Image.Resampling.LANCZOS)]
+        else:
+            frames = [base.resize((64, 64), Image.Resampling.LANCZOS)]
+        interval = 0.0
+
+    result = (frames, interval)
+    _TRAY_ANIM_CACHE[state] = result
+    return result
+
+
+def _load_tray_icon(state: str = "idle") -> Image.Image:
+    frames, _ = _get_tray_animation(state)
+    return frames[0]
 
 
 class TrayMonitor:
@@ -5033,6 +5172,8 @@ class TrayMonitor:
         self._just_updated = just_updated
         self._icon: Optional[pystray.Icon] = None
         self._stop_win_event: int = 0
+        self._state_lock = threading.Lock()
+        self._anim_event = threading.Event()
         self._current_state: str = ""
         self._last_unread_poll: float = 0.0
         self._last_update_poll: float = 0.0
@@ -5053,10 +5194,52 @@ class TrayMonitor:
     def _set_state(self, state: str, tooltip: str) -> None:
         if self._icon is None:
             return
-        if state != self._current_state:
-            self._icon.icon = _load_tray_icon(state)
-            self._current_state = state
-        self._icon.title = tooltip[:120]
+        changed = False
+        with self._state_lock:
+            if state != self._current_state:
+                self._current_state = state
+                changed = True
+        if changed:
+            frames, _ = _get_tray_animation(state)
+            try:
+                self._icon.icon = frames[0]
+            except Exception as exc:
+                logger.debug("Tray icon update skipped: %s", exc)
+            self._anim_event.set()
+        try:
+            self._icon.title = tooltip[:120]
+        except Exception:
+            pass
+
+    def _animator_loop(self) -> None:
+        """Advance animated tray icon frames with zero CPU usage during static states."""
+        active_state = ""
+        frame_idx = 0
+        while not self._stop_event.is_set():
+            self._anim_event.clear()
+            with self._state_lock:
+                state = self._current_state
+            frames, interval = _get_tray_animation(state)
+            if state != active_state:
+                active_state = state
+                frame_idx = 0
+
+            if len(frames) <= 1 or interval <= 0.0:
+                self._anim_event.wait()
+                continue
+
+            if self._anim_event.wait(timeout=interval) or self._stop_event.is_set():
+                continue
+
+            with self._state_lock:
+                if self._current_state != active_state:
+                    continue
+            frame_idx = (frame_idx + 1) % len(frames)
+            if self._icon is not None:
+                try:
+                    self._icon.icon = frames[frame_idx]
+                except Exception as exc:
+                    logger.debug("Tray animation frame skipped: %s", exc)
 
     def _notify(self, title: str, message: str) -> None:
         if self._icon is not None:
@@ -5067,8 +5250,8 @@ class TrayMonitor:
 
     def _refresh_unread_indicator(self) -> None:
         if not is_outlook_running():
-            if self._current_state not in ("busy", "error"):
-                self._set_state("idle", f"{APP_NAME} — очікує Outlook")
+            if self._current_state not in ("busy", "pending", "error"):
+                self._set_state("waiting", f"{APP_NAME} — очікує Outlook")
             return
         try:
             ol = load_config().get("outlook", {})
@@ -5137,7 +5320,10 @@ class TrayMonitor:
                 )
                 self._session_checked_once = True
                 msg = res.get("message", "Готово")
-                self._refresh_unread_indicator()
+                if not res.get("ok", True):
+                    self._set_state("error", f"{APP_NAME} — помилка: {msg}")
+                else:
+                    self._refresh_unread_indicator()
                 if res.get("delivered"):
                     self._notify(APP_NAME, msg)
                 elif not res.get("busy") and (reason.startswith("manual") or not res.get("ok", True)):
@@ -5229,6 +5415,7 @@ class TrayMonitor:
 
     def _request_shutdown(self) -> None:
         self._stop_event.set()
+        self._anim_event.set()
         self._ui_queue.put("quit")
         if self._icon is not None:
             try:
@@ -5238,6 +5425,7 @@ class TrayMonitor:
 
     def _quit(self, icon: pystray.Icon, _item: pystray.MenuItem) -> None:
         self._stop_event.set()
+        self._anim_event.set()
         self._ui_queue.put("quit")
         icon.stop()
 
@@ -5364,7 +5552,7 @@ class TrayMonitor:
 
         logger.info("Scheduled check %s: Outlook is closed; silently launching Outlook minimized", due_slot)
         if launch_outlook_minimized():
-            self._set_state("idle", f"{APP_NAME} — {self._t('tray_sched_launching', slot=due_slot)}")
+            self._set_state("pending", f"{APP_NAME} — {self._t('tray_sched_launching', slot=due_slot)}")
             return due_slot
 
         logger.warning("Scheduled check %s: failed to launch Outlook automatically", due_slot)
@@ -5408,7 +5596,7 @@ class TrayMonitor:
                             pending_bypass_interval = False
                             pending_reason = "outlook_start"
                             logger.info("Outlook already running at tray startup; scheduling check in %ds", delay)
-                            self._set_state("idle", f"{APP_NAME} — перевірка через {delay} сек...")
+                            self._set_state("pending", f"{APP_NAME} — перевірка через {delay} сек...")
 
                 # Complete silent-launch handoff once OUTLOOK.EXE appears
                 if pending_launch_slot is not None:
@@ -5423,7 +5611,7 @@ class TrayMonitor:
                             pending_launch_slot,
                             delay,
                         )
-                        self._set_state("idle", f"{APP_NAME} — {self._t('tray_sched_waiting_sync', slot=pending_launch_slot, sec=delay)}")
+                        self._set_state("pending", f"{APP_NAME} — {self._t('tray_sched_waiting_sync', slot=pending_launch_slot, sec=delay)}")
                         pending_launch_slot = None
                         pending_launch_deadline = None
                     elif pending_launch_deadline is not None and time.time() >= pending_launch_deadline:
@@ -5431,7 +5619,7 @@ class TrayMonitor:
                         self._notify(APP_NAME, self._t("tray_sched_launch_failed", slot=pending_launch_slot))
                         pending_launch_slot = None
                         pending_launch_deadline = None
-                        self._set_state("idle", f"{APP_NAME} — очікує Outlook")
+                        self._set_state("waiting", f"{APP_NAME} — очікує Outlook")
                 elif running_now and not self._outlook_was_running:
                     if sc.get("check_on_outlook_start", True):
                         can_run = (not self._session_checked_once) or self._min_interval_ok(sc)
@@ -5442,7 +5630,7 @@ class TrayMonitor:
                             pending_bypass_interval = not self._session_checked_once
                             pending_reason = "outlook_start"
                             logger.info("Outlook started; scheduling check in %ds", delay)
-                            self._set_state("idle", f"{APP_NAME} — Outlook запущено, перевірка через {delay} сек...")
+                            self._set_state("pending", f"{APP_NAME} — Outlook запущено, перевірка через {delay} сек...")
                         else:
                             min_mins = int(sc.get("min_interval_minutes", 30))
                             logger.info("Outlook started; check skipped due to min_interval_minutes=%d", min_mins)
@@ -5479,8 +5667,8 @@ class TrayMonitor:
                         self._last_unread_poll = time.time()
                         self._refresh_unread_indicator()
                 elif pending_launch_slot is None:
-                    if self._current_state not in ("idle", "busy", "error"):
-                        self._set_state("idle", f"{APP_NAME} — очікує Outlook")
+                    if self._current_state not in ("waiting", "busy", "error"):
+                        self._set_state("waiting", f"{APP_NAME} — очікує Outlook")
             except Exception as exc:
                 logger.warning("Watcher loop error: %s", exc)
             self._stop_event.wait(5.0)
@@ -5540,14 +5728,17 @@ class TrayMonitor:
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(lambda _i: self._t("tray_exit"), self._quit),
         )
-        self._icon = pystray.Icon("ai_mail_checker", _load_tray_icon("idle"), f"{APP_NAME} — очікує Outlook", menu)
-        self._current_state = "idle"
+        init_state = "idle" if is_outlook_running() else "waiting"
+        init_tip = f"{APP_NAME} — Outlook активний" if init_state == "idle" else f"{APP_NAME} — очікує Outlook"
+        self._icon = pystray.Icon("ai_mail_checker", _load_tray_icon(init_state), init_tip, menu)
+        self._current_state = init_state
 
         def _on_ready(icon: pystray.Icon) -> None:
             icon.visible = True
             sync_installed_version_meta()
             if self._just_updated:
                 self._notify(APP_NAME, f"Успішно оновлено до v{__version__}! Усі налаштування збережено.")
+            threading.Thread(target=self._animator_loop, daemon=True).start()
             threading.Thread(target=self._background_loop, daemon=True).start()
 
         def _pump_ui_queue() -> None:
@@ -5576,6 +5767,7 @@ class TrayMonitor:
         finally:
             self._ui_host_active = False
             self._stop_event.set()
+            self._anim_event.set()
             if self._icon is not None:
                 try:
                     self._icon.stop()

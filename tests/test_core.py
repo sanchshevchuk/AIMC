@@ -436,6 +436,29 @@ class TestCoreStorageAndSecurity(unittest.TestCase):
         self.assertEqual(mon._ui_queue.get_nowait(), "open_settings")
         self.assertEqual(mon._ui_queue.get_nowait(), "open_feedback")
 
+    def test_tray_icon_animations_all_states(self) -> None:
+        from src import ui
+
+        ui._TRAY_ANIM_CACHE.clear()
+        expected = {
+            "waiting": (1, False),
+            "idle": (1, False),
+            "pending": (6, True),
+            "busy": (6, True),
+            "unread": (2, True),
+            "urgent": (2, True),
+            "error": (2, True),
+        }
+        for state, (cnt, animated) in expected.items():
+            frames, interval = ui._get_tray_animation(state)
+            self.assertEqual(len(frames), cnt, f"Unexpected frame count for {state}")
+            self.assertEqual(interval > 0.0, animated, f"Unexpected animation flag for {state}")
+            for fr in frames:
+                self.assertEqual(fr.size, (64, 64))
+                self.assertEqual(fr.mode, "RGBA")
+            # Second call returns cached tuple
+            self.assertIs(ui._get_tray_animation(state)[0], frames)
+
 
 if __name__ == "__main__":
     unittest.main()

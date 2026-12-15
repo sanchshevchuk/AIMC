@@ -5,6 +5,21 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.8.5] — 2026-12-15
+
+### Added & Improved
+- **Animated Glanceable Tray Status Icons (`src/ui.py`):**
+  - Added 4× supersampled, in-memory cached animated tray icon states with a zero-CPU-at-rest animator thread (`_animator_loop()`):
+    - `waiting` (dimmed desaturated icon when Classic Outlook is closed),
+    - `idle` (crisp full-color brand icon when Outlook is active and all digests are read),
+    - `pending` (rotating sky-blue sweep arc while waiting for Outlook sync),
+    - `busy` (rotating amber spinner during mail check / AI analysis),
+    - `unread` (gentle emerald breathing indicator),
+    - `urgent` (pulsing crimson `!` heartbeat),
+    - `error` (pulsing red `✕` badge, now also triggered accurately when `run_check()` returns `ok=False`).
+
+---
+
 ## [0.8.4] — 2026-12-15
 
 ### Improved
