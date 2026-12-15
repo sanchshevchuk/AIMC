@@ -5,6 +5,26 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.8.6] — 2026-12-15
+
+### Security & Stability Hardening (Full Codebase Audit)
+- **Tkinter GUI & System Tray Reliability (`src/ui.py`):**
+  - Fixed a `bind_all` clipboard/context-menu leak on `TrayMonitor`'s shared Tk host that could raise `tk.TclError` after closing and reopening Settings or Feedback.
+  - Unbound `<MouseWheel>` scroll handlers and cancelled pending `after()` timers on window close and live language switches; made `_safe_ui()` strictly main-thread-safe across `SettingsWindow`, `SetupWizardWindow`, `FeedbackDialog`, and `InstallerWindow`.
+  - Guarded `InstallerWindow` against mid-install window close (`WM_DELETE_WINDOW`) and reset error styling on retry; prevented stale async provider test/model responses from overwriting a newly selected provider; fixed Outlook tab staying stuck on "Loading mailbox list..." after language change when Outlook is closed.
+  - Hardened `TrayMonitor` against `_on_ready` registry errors, `_refresh_unread_indicator` racing with `"busy"` state, `_animator_loop` shutdown lost-wakeup, Win32 `HICON` handle leaks, and unhandled `os.startfile` errors.
+- **AI Classification, Privacy & Digest Security (`src/ai.py`, `src/outlook.py`):**
+  - Blocked arbitrary URL injection (`https://`, `file://`) from unmatched AI output by stripping AI-supplied `open_url` values and enforcing `aimail://open/` scheme validation in HTML digest rendering; validated `attachments` types before rendering.
+  - Fixed negated invoice phrases (`"ще не оплачено"`, `"not yet paid"`, `"to be paid"`) being misclassified as paid/settled, and prevented older handled emails in the same thread/chunk from superseding newer urgent follow-ups.
+  - Preserved `last_run_ts` on failed runs and `--offline-preview` so weekend/outage lookback extension keeps working; defaulted blank `openai_compatible` `base_url` to `http://localhost:11434/v1` across analysis and tests; filtered Gemini `thought` parts, handled `content: null`, and sanitized `fetch_available_models()` errors.
+  - Improved Outlook COM reliability: pass `StoreID` to `GetItemFromID` when marking posted digests unread, sort unread digests newest-first before checking urgent flags, index Sent Items across stores for cross-store attachment forwards, preserve forward timestamps/labels, fix `_reply_badge` word-boundary check, and explicitly type Win32 Toolhelp handles.
+- **Core Storage, Self-Updater & CI (`src/core.py`, `src/updater.py`, `.github/workflows/`, `build_exe.bat`):**
+  - Eliminated intra-process `state.json` write races via unique per-write temp files, `os.replace` retries, and `STATE_LOCK` serialization; added midnight schedule catch-up, null-field state recovery, HKCU/HKLM trust separation, safer `install_per_user` binary replacement and config preservation, and localized window closing.
+  - Validated every GitHub update redirect target *before* following and validated `release_url` before opening in browser; closed sibling `AIMailChecker.exe` windows before swapping and added an `Else` restart/cleanup fallback in the update `.vbs` helper.
+  - Added pre-build `__version__ == tag` verification and test execution in `release.yml`, `errorlevel` checks in `build_exe.bat`, and 8 new regression tests (49 total).
+
+---
+
 ## [0.8.5] — 2026-12-15
 
 ### Added & Improved
