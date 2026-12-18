@@ -2066,11 +2066,12 @@ class SettingsWindow:
         ttk.Entry(lim_frame, textvariable=self.max_emails_var, width=7).pack(side="left", padx=(8, 0))
 
         self.only_unread_var = tk.BooleanVar(value=bool(ol_cfg.get("only_unread", False)))
+        self.reinclude_unread_var = tk.BooleanVar(value=bool(ol_cfg.get("reinclude_unread", True)))
         self.skip_replied_var = tk.BooleanVar(value=bool(ol_cfg.get("skip_replied", False)))
         self.skip_bulk_var = tk.BooleanVar(value=bool(ol_cfg.get("skip_bulk", True)))
 
         chk_frame = tk.Frame(b3, bg=BG_CARD)
-        chk_frame.grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        chk_frame.grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 6))
         ttk.Checkbutton(
             chk_frame, text=self._t("chk_unread"), variable=self.only_unread_var, style="Card.TCheckbutton"
         ).pack(side="left", padx=(0, 16))
@@ -2081,11 +2082,18 @@ class SettingsWindow:
             chk_frame, text=self._t("chk_skip_bulk"), variable=self.skip_bulk_var, style="Card.TCheckbutton"
         ).pack(side="left")
 
+        ttk.Checkbutton(
+            b3,
+            text=self._t("chk_reinclude_unread"),
+            variable=self.reinclude_unread_var,
+            style="Card.TCheckbutton",
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
         tk.Label(b3, text=self._t("ol_lbl_exclude"), font=(UI_FONT, 9), bg=BG_CARD, fg=INK_BODY).grid(
-            row=2, column=0, sticky="w", pady=4
+            row=3, column=0, sticky="w", pady=4
         )
         self.exclude_senders_var = tk.StringVar(value=", ".join(ol_cfg.get("exclude_senders", [])))
-        ttk.Entry(b3, textvariable=self.exclude_senders_var).grid(row=2, column=1, sticky="ew", pady=4, padx=(12, 0))
+        ttk.Entry(b3, textvariable=self.exclude_senders_var).grid(row=3, column=1, sticky="ew", pady=4, padx=(12, 0))
 
     def _refresh_trust_status(self) -> None:
         if self._closed:
@@ -2393,6 +2401,7 @@ class SettingsWindow:
         ol["lookback_hours"] = max(1, int(self.lookback_var.get().strip() or "24"))
         ol["max_emails_per_store"] = max(1, int(self.max_emails_var.get().strip() or "50"))
         ol["only_unread"] = bool(self.only_unread_var.get())
+        ol["reinclude_unread"] = bool(self.reinclude_unread_var.get())
         ol["skip_replied"] = bool(self.skip_replied_var.get())
         ol["skip_bulk"] = bool(self.skip_bulk_var.get())
         ol["exclude_senders"] = [x.strip() for x in self.exclude_senders_var.get().split(",") if x.strip()]

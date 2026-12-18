@@ -22,6 +22,8 @@ def _make_email(
     conv_id: str = "",
     body: str = "Hello world",
     replied: bool = False,
+    unread: bool = True,
+    was_seen: bool = False,
     received_time: datetime.datetime | None = None,
 ) -> EmailMessage:
     rt = received_time or datetime.datetime(2026, 12, 13, 10, 0)
@@ -37,7 +39,7 @@ def _make_email(
         received_str=rt.strftime("%d.%m.%Y %H:%M"),
         to_line="boss@example.com",
         cc_line="",
-        unread=True,
+        unread=unread,
         importance=1,
         flagged=False,
         replied=replied,
@@ -46,6 +48,7 @@ def _make_email(
         attachments=[],
         body_snippet=body,
         conversation_id=conv_id or f"CONV_{store_name}_{idx}",
+        was_seen=was_seen,
     )
 
 
@@ -526,6 +529,227 @@ class TestAISecurityAndReliability(unittest.TestCase):
         ):
             ai.run_check(config=cfg, offline_preview=True, trigger="preview")
         self.assertEqual(saved[-1]["last_run_ts"], prev_ts)
+
+    def test_fetch_recent_emails_reincludes_recent_unread_only_within_cutoff(self) -> None:
+        from contextlib import contextmanager
+        from src import outlook
+
+        now = datetime.datetime.now()
+
+        class _FakeAttachments:
+            Count = 0
+
+        class _FakePropAccessor:
+            def __init__(self, last_verb: int = 0):
+                self._last_verb = last_verb
+
+            def GetProperty(self, tag):
+                if tag == outlook.PR_LAST_VERB_EXECUTED:
+                    return self._last_verb
+                return 0
+
+        class _FakeMail:
+            Class = outlook.OL_MAIL_ITEM_CLASS
+            Importance = 1
+            FlagStatus = 0
+            To = "me@example.com"
+            CC = ""
+            SenderEmailType = "SMTP"
+
+            def __init__(self, eid, subject, dt, unread, last_verb=0):
+                self.EntryID = eid
+                self.Subject = subject
+                self.ReceivedTime = dt
+                self.UnRead = unread
+                self.SenderName = "Colleague"
+                self.SenderEmailAddress = "col@example.com"
+                self.Body = "Message body"
+                self.ConversationID = f"CONV_{eid}"
+                self.Attachments = _FakeAttachments()
+                self.PropertyAccessor = _FakePropAccessor(last_verb=last_verb)
+
+        class _FakeItems:
+            def __init__(self, mails):
+                self._mails = list(mails)
+                self._idx = 0
+
+            def Sort(self, _field, _desc):
+                self._mails.sort(key=lambda m: m.ReceivedTime, reverse=True)
+
+            def GetFirst(self):
+                self._idx = 0
+                return self._mails[0] if self._mails else None
+
+            def GetNext(self):
+                self._idx += 1
+                return self._mails[self._idx] if self._idx < len(self._mails) else None
+
+        class _FakeFolder:
+            Name = "Inbox"
+
+            def __init__(self, mails):
+                self.Items = _FakeItems(mails)
+
+        class _FakeStore:
+            DisplayName = "work@example.com"
+            StoreID = "STORE_1"
+
+        class _FakeStores:
+            Count = 1
+
+            def Item(self, _idx):
+                return _FakeStore()
+
+        class _FakeNS:
+            Stores = _FakeStores()
+
+        mails = [
+            _FakeMail("NEW_1", "Brand new email", now - datetime.timedelta(minutes=10), unread=True),
+            _FakeMail("SEEN_UNREAD", "Earlier unread email", now - datetime.timedelta(hours=3), unread=True),
+            _FakeMail("SEEN_READ", "Already read email", now - datetime.timedelta(hours=4), unread=False),
+            _FakeMail("SEEN_REPLIED", "Unread but replied", now - datetime.timedelta(hours=5), unread=True, last_verb=102),
+            _FakeMail("LAST_YEAR", "Last year unread", now - datetime.timedelta(days=365), unread=True),
+        ]
+
+        @contextmanager
+        def _fake_com():
+            yield MagicMock(), _FakeNS()
+
+        with (
+            patch.object(outlook, "com_session", _fake_com),
+            patch.object(outlook, "_find_folder", return_value=_FakeFolder(mails)),
+            patch.object(outlook, "_build_sent_index", return_value=({}, {})),
+        ):
+            collected, stats = outlook.fetch_recent_emails(
+                lookback_hours=24,
+                seen_ids={"SEEN_UNREAD", "SEEN_READ", "SEEN_REPLIED"},
+                reinclude_unread=True,
+            )
+
+        by_id = {m.entry_id: m for m in collected}
+        self.assertEqual(set(by_id.keys()), {"NEW_1", "SEEN_UNREAD"})
+        self.assertFalse(by_id["NEW_1"].was_seen)
+        self.assertTrue(by_id["SEEN_UNREAD"].was_seen)
+        self.assertEqual(stats["new_unseen"], 1)
+        self.assertEqual(stats["re_included_unread"], 1)
+        self.assertEqual(stats["skipped_seen"], 2)
+
+    def test_run_check_skips_duplicate_digest_when_only_seen_unread_and_includes_them_with_new_mail(self) -> None:
+        cfg = copy.deepcopy(core.DEFAULT_CONFIG)
+        seen_unread = _make_email(1, subject="Still Unread", unread=True, was_seen=True)
+        brand_new = _make_email(2, subject="Fresh Mail", unread=True, was_seen=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st_path = Path(tmp) / "state.json"
+
+            # Case 1: Only previously seen unread emails (0 new) -> NO AI call, NO duplicate digest
+            analyze_mock = MagicMock()
+            save_digest_mock = MagicMock()
+            with (
+                patch.object(core, "get_state_path", return_value=st_path),
+                patch.object(ai, "try_acquire_mutex", return_value=123),
+                patch.object(ai, "release_handle"),
+                patch.object(ai, "is_url_protocol_registered", return_value=True),
+                patch.object(
+                    ai,
+                    "fetch_recent_emails",
+                    return_value=([seen_unread], {"store_names": ["work@example.com"], "scanned_in_window": 1, "skipped_seen": 0}),
+                ),
+                patch.object(ai, "analyze_emails", analyze_mock),
+                patch.object(ai, "save_digest_to_outlook", save_digest_mock),
+            ):
+                res = ai.run_check(config=cfg, ignore_seen=False)
+
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["delivered"])
+            analyze_mock.assert_not_called()
+            save_digest_mock.assert_not_called()
+
+            # Case 2: At least one new email arrives -> analyzes BOTH new + still-unread together
+            analyzed_subjects = []
+
+            def fake_analyze(chunk, _cfg, model_override=""):
+                analyzed_subjects.extend([m.subject for m in chunk])
+                return (
+                    {
+                        "overall_summary": "Updated digest",
+                        "urgent": [],
+                        "invoices": [],
+                        "important": [
+                            {"email_index": i, "subject": m.subject, "summary": "Needs action"}
+                            for i, m in enumerate(chunk, start=1)
+                        ],
+                        "fyi": [],
+                        "skipped_count": 0,
+                    },
+                    "gemini-3.5-flash-lite",
+                )
+
+            with (
+                patch.object(core, "get_state_path", return_value=st_path),
+                patch.object(ai, "try_acquire_mutex", return_value=123),
+                patch.object(ai, "release_handle"),
+                patch.object(ai, "is_url_protocol_registered", return_value=True),
+                patch.object(
+                    ai,
+                    "fetch_recent_emails",
+                    return_value=([brand_new, seen_unread], {"store_names": ["work@example.com"], "scanned_in_window": 2, "skipped_seen": 0}),
+                ),
+                patch.object(ai, "analyze_emails", side_effect=fake_analyze),
+                patch.object(ai, "save_digest_to_outlook", return_value="work@example.com/AI Digest"),
+            ):
+                res2 = ai.run_check(config=cfg, ignore_seen=False)
+
+            self.assertTrue(res2["delivered"])
+            self.assertEqual(set(analyzed_subjects), {"Still Unread", "Fresh Mail"})
+
+    def test_per_mailbox_skips_store_with_no_new_emails(self) -> None:
+        cfg = copy.deepcopy(core.DEFAULT_CONFIG)
+        cfg["outlook"]["digest_scope"] = "per_mailbox"
+        box1_new = _make_email(1, store_name="box1@example.com", subject="Box1 New", was_seen=False)
+        box1_unread = _make_email(2, store_name="box1@example.com", subject="Box1 Old Unread", was_seen=True)
+        box2_unread_only = _make_email(3, store_name="box2@example.com", subject="Box2 Old Unread", was_seen=True)
+
+        analyzed_stores = []
+
+        def fake_analyze(chunk, _cfg, model_override=""):
+            analyzed_stores.append((chunk[0].store_name, [m.subject for m in chunk]))
+            return (
+                {
+                    "overall_summary": "OK",
+                    "urgent": [],
+                    "invoices": [],
+                    "important": [{"email_index": i, "subject": m.subject, "summary": "Act"} for i, m in enumerate(chunk, start=1)],
+                    "fyi": [],
+                    "skipped_count": 0,
+                },
+                "gemini-3.5-flash-lite",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st_path = Path(tmp) / "state.json"
+            with (
+                patch.object(core, "get_state_path", return_value=st_path),
+                patch.object(ai, "try_acquire_mutex", return_value=123),
+                patch.object(ai, "release_handle"),
+                patch.object(ai, "is_url_protocol_registered", return_value=True),
+                patch.object(
+                    ai,
+                    "fetch_recent_emails",
+                    return_value=(
+                        [box1_new, box1_unread, box2_unread_only],
+                        {"store_names": ["box1@example.com", "box2@example.com"]},
+                    ),
+                ),
+                patch.object(ai, "analyze_emails", side_effect=fake_analyze),
+                patch.object(ai, "save_digest_to_outlook", return_value="box1@example.com/AI Digest"),
+            ):
+                res = ai.run_check(config=cfg, ignore_seen=False)
+
+        self.assertTrue(res["delivered"])
+        self.assertEqual(len(analyzed_stores), 1)
+        self.assertEqual(analyzed_stores[0][0], "box1@example.com")
+        self.assertEqual(set(analyzed_stores[0][1]), {"Box1 New", "Box1 Old Unread"})
 
 
 if __name__ == "__main__":

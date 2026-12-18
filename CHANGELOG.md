@@ -5,6 +5,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.8.7] — 2026-12-18
+
+### Improved
+- **Carry Over Still-Unread Emails Into Newer Digests (`src/outlook.py`, `src/ai.py`, `src/core.py`, `src/ui.py`, `src/ui_i18n.py`):**
+  - Added `outlook.reinclude_unread` (enabled by default, configurable in Outlook → Advanced Filters across all 10 languages): previously analyzed emails that are still **unread**, **unanswered / not forwarded**, and within the configured `lookback_hours` window are automatically included in the next digest so the latest digest always reflects all current unread mail for the period (older emails outside `lookback_hours` are never pulled).
+  - Added a duplicate-digest guard in `run_check()` (including per-mailbox scope): if no new emails arrived since the last check, AI is skipped and no duplicate digest is created because the latest digest already contains the unread items.
+  - Added 3 regression tests covering lookback cutoff enforcement, duplicate-digest suppression, and per-mailbox unread carry-over (52 tests total).
+
+---
+
 ## [0.8.6] — 2026-12-15
 
 ### Security & Stability Hardening (Full Codebase Audit)

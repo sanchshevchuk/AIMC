@@ -92,6 +92,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "lookback_hours": 24,
         "max_emails_per_store": 50,
         "only_unread": False,
+        "reinclude_unread": True,
         "skip_replied": False,
         "skip_bulk": True,
         "exclude_senders": [
@@ -387,7 +388,8 @@ def build_diagnostic_report(include_logs: bool = True, max_log_lines: int = 80) 
         f"Provider / Model: {prov} / {model}",
         f"Outlook: scope={ol.get('digest_scope', 'combined')}, lookback={ol.get('lookback_hours', 24)}h, "
         f"max_per_store={ol.get('max_emails_per_store', 50)}, selected_stores={len(ol.get('selected_stores') or [])}, "
-        f"only_unread={bool(ol.get('only_unread', False))}, skip_replied={bool(ol.get('skip_replied', False))}, "
+        f"only_unread={bool(ol.get('only_unread', False))}, reinclude_unread={bool(ol.get('reinclude_unread', True))}, "
+        f"skip_replied={bool(ol.get('skip_replied', False))}, "
         f"skip_bulk={bool(ol.get('skip_bulk', True))}",
         f"Trusted aimail:// protocol: {is_aimail_protocol_trusted()}",
         f"Schedule: on_start={bool(sc.get('check_on_outlook_start', True))}, "

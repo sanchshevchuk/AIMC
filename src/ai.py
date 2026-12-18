@@ -1146,6 +1146,7 @@ def run_check(
         if effective_lh > configured_lh:
             logger.info("Extended incremental lookback window from %dh to %dh based on last_run_ts", configured_lh, effective_lh)
 
+        reinclude_unread = bool(ol_cfg.get("reinclude_unread", True))
         emails, stats = fetch_recent_emails(
             selected_stores=ol_cfg.get("selected_stores") or None,
             lookback_hours=effective_lh,
@@ -1155,14 +1156,17 @@ def run_check(
             skip_bulk=bool(ol_cfg.get("skip_bulk", True)),
             exclude_senders=ol_cfg.get("exclude_senders") or [],
             seen_ids=set() if ignore_seen else get_seen_id_set(state),
+            reinclude_unread=False if ignore_seen else reinclude_unread,
         )
 
-        if not emails:
+        has_new_emails = ignore_seen or any(not m.was_seen for m in emails)
+        if not emails or not has_new_emails:
             now_str = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
             lh = effective_lh
             scanned = int(stats.get("scanned_in_window", 0))
-            skipped_seen = int(stats.get("skipped_seen", 0))
-            if scanned == 0:
+            re_inc = sum(1 for m in emails if m.was_seen)
+            skipped_seen = int(stats.get("skipped_seen", 0)) + re_inc
+            if scanned == 0 and not emails:
                 msg = f"За останні {lh} год. листів не знайдено"
             elif not ignore_seen and skipped_seen > 0:
                 msg = f"Нових листів немає (усі {skipped_seen} за {lh} год. уже проаналізовано)"
@@ -1178,6 +1182,7 @@ def run_check(
             return {"ok": True, "delivered": False, "message": msg, "stats": stats}
 
         deliveries: List[Dict[str, Any]] = []
+        analyzed_emails: List[EmailMessage] = emails
         by_store: Dict[str, List[EmailMessage]] = defaultdict(list)
         for m in emails:
             by_store[m.store_name].append(m)
@@ -1185,10 +1190,14 @@ def run_check(
 
         if ol_cfg.get("digest_scope", "combined") == "per_mailbox" and emails:
             active_model = ""
+            analyzed_emails = []
             for store_name in stats.get("store_names") or list(by_store.keys()):
                 store_emails = by_store.get(store_name, [])
                 if not store_emails:
                     continue
+                if not ignore_seen and not any(not m.was_seen for m in store_emails):
+                    continue
+                analyzed_emails.extend(store_emails)
                 per_stats = {
                     "stores_checked": 1,
                     "store_names": [store_name],
@@ -1310,18 +1319,18 @@ def run_check(
             )
 
         if not offline_preview:
-            mark_ids_seen(state, [m.entry_id for m in emails])
+            mark_ids_seen(state, [m.entry_id for m in analyzed_emails])
 
         delivered_list = [d for d in deliveries if d.get("delivered")]
         now_str = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
 
         if not delivered_list:
-            msg = f"Важливих листів немає (перевірено {len(emails)}, усе відсіяно — дайджест не створювався)"
+            msg = f"Важливих листів немає (перевірено {len(analyzed_emails)}, усе відсіяно — дайджест не створювався)"
             upd_empty: Dict[str, Any] = {"last_run_str": now_str, "last_status": f"{msg} ({now_str})"}
             if not offline_preview:
                 upd_empty["last_run_ts"] = time.time()
             state.update(upd_empty)
-            append_run_history(state, "empty", trigger_label, f"Перевірено {len(emails)} — усе відсіяно (лист не створено)", details=msg)
+            append_run_history(state, "empty", trigger_label, f"Перевірено {len(analyzed_emails)} — усе відсіяно (лист не створено)", details=msg)
             _persist_run_state(state)
             logger.info("%s (%s)", msg, trigger_label)
             return {
@@ -1339,10 +1348,10 @@ def run_check(
         total_fyi = sum(d["fyi"] for d in delivered_list)
         dest_summary = "; ".join(d["destination"] for d in delivered_list)
         full_status = (
-            f"OK ({now_str}): {len(emails)} листів -> термінових {total_urgent}, "
+            f"OK ({now_str}): {len(analyzed_emails)} листів -> термінових {total_urgent}, "
             f"важливих {total_important}, рахунків {total_invoices} -> {dest_summary}"
         )
-        short_hist = f"{len(emails)} лист. → терм. {total_urgent}, важл. {total_important}, рах. {total_invoices}, до від. {total_fyi}"
+        short_hist = f"{len(analyzed_emails)} лист. → терм. {total_urgent}, важл. {total_important}, рах. {total_invoices}, до від. {total_fyi}"
         upd_ok: Dict[str, Any] = {"last_run_str": now_str, "last_status": full_status}
         if not offline_preview:
             upd_ok["last_run_ts"] = time.time()

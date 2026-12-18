@@ -116,6 +116,7 @@ class EmailMessage:
     reply_time_str: str = ""
     reply_snippet: str = ""
     conversation_id: str = ""
+    was_seen: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -455,6 +456,7 @@ def fetch_recent_emails(
     skip_bulk: bool = True,
     exclude_senders: Optional[List[str]] = None,
     seen_ids: Optional[Set[str]] = None,
+    reinclude_unread: bool = False,
 ) -> Tuple[List[EmailMessage], Dict[str, Any]]:
     cutoff = datetime.datetime.now() - datetime.timedelta(hours=max(1, int(lookback_hours)))
     exclude_lower = [s.strip().lower() for s in (exclude_senders or []) if s.strip()]
@@ -469,6 +471,8 @@ def fetch_recent_emails(
         "skipped_bulk": 0,
         "skipped_replied": 0,
         "skipped_sender": 0,
+        "re_included_unread": 0,
+        "new_unseen": 0,
         "collected": 0,
     }
 
@@ -529,12 +533,13 @@ def fetch_recent_emails(
                         continue
 
                     entry_id = str(getattr(item, "EntryID", "") or "")
-                    if entry_id and entry_id in seen_ids:
+                    unread = bool(getattr(item, "UnRead", False))
+                    is_seen = bool(entry_id and entry_id in seen_ids)
+                    if is_seen and not (reinclude_unread and unread):
                         stats["skipped_seen"] += 1
                         item = items.GetNext()
                         continue
 
-                    unread = bool(getattr(item, "UnRead", False))
                     if only_unread and not unread:
                         item = items.GetNext()
                         continue
@@ -566,8 +571,11 @@ def fetch_recent_emails(
                         if verb_dt is not None:
                             reply_time_str = verb_dt.strftime("%d.%m.%Y %H:%M")
 
-                    if skip_replied and (replied or forwarded):
-                        stats["skipped_replied"] += 1
+                    if (skip_replied or is_seen) and (replied or forwarded):
+                        if is_seen:
+                            stats["skipped_seen"] += 1
+                        else:
+                            stats["skipped_replied"] += 1
                         item = items.GetNext()
                         continue
 
@@ -631,6 +639,7 @@ def fetch_recent_emails(
                             reply_time_str=reply_time_str,
                             reply_snippet=reply_snippet,
                             conversation_id=conv_id,
+                            was_seen=is_seen,
                         )
                     )
                     store_collected += 1
@@ -666,6 +675,9 @@ def fetch_recent_emails(
                         msg.reply_time_str = hit[0].strftime("%d.%m.%Y %H:%M")
                         msg.reply_snippet = f"Переслано файл '{fname}' у листі '{hit[1]}': {hit[2]}"
                         break
+            if msg.was_seen and (msg.replied or msg.forwarded):
+                stats["skipped_seen"] += 1
+                continue
             if skip_replied and (msg.replied or msg.forwarded):
                 stats["skipped_replied"] += 1
                 continue
@@ -674,6 +686,8 @@ def fetch_recent_emails(
 
     collected.sort(key=lambda m: m.received_time, reverse=True)
     stats["collected"] = len(collected)
+    stats["re_included_unread"] = sum(1 for m in collected if m.was_seen)
+    stats["new_unseen"] = len(collected) - stats["re_included_unread"]
     return collected, stats
 
 
